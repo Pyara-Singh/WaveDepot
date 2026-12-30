@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>PatchFerry · Rollout console</title>
+    <link rel="stylesheet" href="/style.css">
+    <script src="/dashboard.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <header class="mast">
+        <a class="brand" href="/">Patch<span>Ferry</span></a>
+        <p>Rollout console</p>
+      </header>
+      <form id="connect" class="connect">
+        <label for="token">Coordinator admin token</label>
+        <div class="actions">
+          <input id="token" type="password" autocomplete="off" required>
+          <button>Connect</button>
+        </div>
+      </form>
+      <p id="feedback" role="status"></p>
+      <section id="rollout" hidden>
+        <header class="release">
+          <div>
+            <p id="phase" class="phase"></p>
+            <h1 id="artifact"></h1>
+            <p id="details"></p>
+          </div>
+          <button id="promote" type="button">Release to stable ring</button>
+        </header>
+        <dl class="metrics">
+          <div><dt>Online / enrolled</dt><dd id="online"></dd></div>
+          <div><dt>Verified and staged</dt><dd id="staged"></dd></div>
+          <div><dt>Origin sent</dt><dd id="origin"></dd></div>
+          <div><dt>LAN peers delivered</dt><dd id="peers"></dd></div>
+        </dl>
+        <section class="fleet">
+          <h2>Fleet</h2>
+          <p id="empty">Waiting for an agent to check in.</p>
+          <div class="table-scroll" id="fleet-table" hidden>
+            <table>
+              <thead><tr>
+                <th scope="col">Agent</th><th scope="col">Site</th><th scope="col">Ring</th>
+                <th scope="col">Status</th><th scope="col">Verified chunks</th>
+                <th scope="col">Peer received</th><th scope="col">Peer failures</th>
+              </tr></thead>
+              <tbody id="nodes"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </main>
+  </body>
+</html>

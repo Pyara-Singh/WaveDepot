@@ -1,0 +1,70 @@
+# PatchFerry
+
+PatchFerry distributes large update files to machines at a school, lab, or branch office. An agent fetches verified chunks from other machines at the same site, then falls back to the origin if a peer drops out or sends invalid bytes. A pilot ring can warm the LAN before the operator opens the rollout to the stable ring.
+
+The Go binary contains the publisher, coordinator, agent, and web dashboard. Each coordinator serves one immutable release snapshot. Agents stage the verified artifact under `<data>/staged/<release-id>/<filename>`, where an existing installer or deployment tool can pick it up. The installer owns activation, rollback, and any platform-specific signature checks.
+
+## Try a local rollout
+
+Use Go 1.23 or later. These commands use PowerShell from the project directory.
+
+**Terminal 1. Publish and serve a release.**
+
+```powershell
+New-Item -ItemType Directory -Force bin, demo-data | Out-Null
+go build -o bin/patchferry.exe ./cmd/patchferry
+$env:PATCHFERRY_AGENT_TOKEN = 'local-agent-demo'
+$env:PATCHFERRY_ADMIN_TOKEN = 'local-admin-demo'
+[IO.File]::WriteAllBytes((Join-Path $PWD 'demo-data/update.bin'), [byte[]]::new(16MB))
+.\bin\patchferry.exe publish -file demo-data/update.bin -release releases/demo
+.\bin\patchferry.exe serve -release releases/demo
+```
+
+**Terminal 2. Start a pilot agent.**
+
+```powershell
+$env:PATCHFERRY_AGENT_TOKEN = 'local-agent-demo'
+.\bin\patchferry.exe agent -id pilot-1 -site lab -ring pilot -data state/pilot
+```
+
+**Terminal 3. Start a stable agent.**
+
+```powershell
+$env:PATCHFERRY_AGENT_TOKEN = 'local-agent-demo'
+.\bin\patchferry.exe agent -id lab-1 -site lab -ring stable -data state/lab
+```
+
+Open the [rollout console](http://127.0.0.1:8080), connect with `local-admin-demo`, and wait for the pilot to show **staged**. Select **Release to stable ring**. The stable agent should stage the same file with its bytes coming from the pilot. You can also use `patchferry status` and `patchferry promote` with the admin token set.
+
+Stop the processes with Ctrl+C. Start the coordinator with the same release directory to retain its promotion. Publish to a fresh directory to try another pilot-first rollout.
+
+## Run across a LAN
+
+- Give the coordinator a hostname and a TLS certificate for that hostname. Use `serve -listen 0.0.0.0:8080 -tls-cert server.pem -tls-key server-key.pem -release releases/demo`. Set distinct, deployment-specific agent and admin tokens on the coordinator. Give the admin token only to rollout operators.
+- Start each agent with a unique `-id`, its site's `-site` value, its own `-data` directory, and the fleet agent token. Set `-coordinator https://updates.example.org:8080 -listen 0.0.0.0:8090` using your own hostname. If the certificate uses a private CA, pass `-trusted-ca ca.pem` to the agent, and add the CA to the browser or operating system trust store for dashboard access.
+- Keep peer port 8090 reachable within the site. The coordinator uses the source IP it sees during check-in and the reported listen port. For peer discovery, agents must reach the coordinator directly with addresses other machines at the site can route to. The LAN data plane serves distributable artifacts over HTTP. The coordinator sends the trusted SHA-256 manifest over HTTPS, and receiving agents verify every chunk.
+- Allow disk space for both the verified chunk cache and the staged artifact, roughly twice the update size per agent. Keep the cache available while other agents need the update.
+
+## Transfer and recovery
+
+1. Publishing snapshots the payload and calculates each chunk's SHA-256 digest and the full artifact digest.
+2. Eligible agents register their verified chunks. The coordinator returns recently seen agents in the same site that have chunks for that release.
+3. Agents try those peers first and give peer attempts a bounded time budget. They download missing or rejected chunks from the origin, verify them, and make the chunk files visible atomically.
+4. Agents recheck their cached chunks after a process restart. After the last chunk arrives, they verify the assembled file and rename it into the staged location.
+
+The two rings are operator-controlled rollout groups for managed agents. The fleet shares one enrollment token in this version. Peer endpoints are intended for distributable artifacts on a trusted LAN. Each agent uses a separate data directory. Fleet check-ins and transfer counters are in memory, while promotion and verified files persist on disk. The coordinator accepts up to 256 agent IDs at once and snapshots of up to 16,384 chunks.
+
+## End-to-end tests and benchmark
+
+```powershell
+go test -count=1 -v ./...
+$env:PATCHFERRY_BENCH_AGENTS = '50'
+go test -run TestCLIEndToEnd -count=1 -v ./e2e
+Remove-Item Env:PATCHFERRY_BENCH_AGENTS
+```
+
+The suite builds the CLI, starts real coordinator and agent processes on loopback, and compares the same artifact and rollout order with and without peers. It measures bytes served by the origin and time from pilot start until the entire fleet stages the file. The result includes the pilot's origin transfer. It checks staged file contents, stable-ring gating, authorization, persisted promotion, site separation, corrupt peer data, an interrupted peer stream, disk-backed resume after an agent is killed, and verified HTTPS to the coordinator.
+
+In a 50-agent loopback run with a 12,583,035-byte artifact, origin traffic fell from 629,151,750 bytes to 12,583,035 bytes, a **98% reduction**.
+
+Loopback isolates the delivery mechanism. The byte counts show how much traffic reached the origin, while rollout times depend on link capacity, disk performance, cache warmup, and concurrent load.
