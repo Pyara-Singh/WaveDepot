@@ -36,7 +36,7 @@ $env:PATCHFERRY_AGENT_TOKEN = 'local-agent-demo'
 .\bin\patchferry.exe agent -id lab-1 -site lab -ring stable -data state/lab
 ```
 
-Open the [rollout console](http://127.0.0.1:8080), connect with `local-admin-demo`, and wait for the pilot to show **staged**. Select **Release to stable ring**. The stable agent should stage the same file with its bytes coming from the pilot. You can also use `patchferry status` and `patchferry promote` with the admin token set.
+Open the [rollout console](http://127.0.0.1:8080), connect with `local-admin-demo`, and wait for the pilot to show **staged**. Select **Release to stable ring** and confirm the promotion. The stable agent should stage the same file with its bytes coming from the pilot. You can also use `patchferry status` and `patchferry promote` with the admin token set.
 
 Stop the processes with Ctrl+C. Start the coordinator with the same release directory to retain its promotion. Publish to a fresh directory to try another pilot-first rollout.
 
@@ -54,7 +54,9 @@ Stop the processes with Ctrl+C. Start the coordinator with the same release dire
 3. Agents try those peers first and give peer attempts a bounded time budget. They download missing or rejected chunks from the origin, verify them, and make the chunk files visible atomically.
 4. Agents recheck their cached chunks after a process restart. After the last chunk arrives, they verify the assembled file and rename it into the staged location.
 
-The two rings are operator-controlled rollout groups for managed agents. The fleet shares one enrollment token in this version. Peer endpoints are intended for distributable artifacts on a trusted LAN. Each agent uses a separate data directory. Fleet check-ins and transfer counters are in memory, while promotion and verified files persist on disk. The coordinator accepts up to 256 agent IDs at once and snapshots of up to 16,384 chunks.
+The two rings are operator-controlled rollout groups for managed agents. Promotion requires at least one pilot, and all known pilots must be online and have staged the active release. Use `serve -pilot-agents pilot-1,pilot-2` to require specific pilots even before they first check in. The coordinator's `/healthz` checks origin availability.
+
+The fleet shares one enrollment token in this version. Peer endpoints are intended for distributable artifacts on a trusted LAN. Each agent uses a separate data directory. Fleet check-ins and transfer counters are in memory, while promotion and verified files persist on disk. The coordinator accepts up to 256 agent IDs at once and snapshots of up to 16,384 chunks.
 
 ## End-to-end tests and benchmark
 

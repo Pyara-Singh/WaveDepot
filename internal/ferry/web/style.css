@@ -186,6 +186,23 @@ h2 { font-size: 1.05rem; line-height: 1.28; letter-spacing: -.015em; }
 .release-details code { font-size: .8rem; }
 .button-promote { display: inline-flex; align-items: center; justify-content: center; gap: .62rem; flex-shrink: 0; color: #193866; }
 .button-promote:hover { border-color: #bed2f5; background: #eaf1ff; }
+.promotion-controls { flex: none; text-align: right; }
+.promotion-controls p { margin-top: .45rem; color: #e1ebfb; font-size: .81rem; }
+.promotion-controls button:disabled { cursor: not-allowed; }
+
+dialog {
+  width: min(28rem, calc(100% - 2rem));
+  padding: 1.3rem;
+  border: 1px solid var(--border);
+  border-radius: .75rem;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 12px 36px #14233b35;
+}
+dialog::backdrop { background: #14233b70; }
+dialog p { margin: .65rem 0 .95rem; color: var(--muted); font-size: .9rem; }
+dialog p.feedback { color: #8c2a21; }
+.dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .55rem; }
 
 .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .85rem; margin: 0 0 .9rem; }
 .metric { position: relative; min-width: 0; padding: 1rem; }
@@ -285,6 +302,7 @@ tbody tr:hover { background: #f7faff; }
   .nav-item { min-height: 2.25rem; padding: .42rem .52rem; font-size: .79rem; }
   .nav-item .icon { display: none; }
   .release { align-items: flex-start; flex-direction: column; }
+  .promotion-controls { text-align: left; }
   .details-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 490px) {

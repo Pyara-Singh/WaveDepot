@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net"
@@ -69,12 +70,19 @@ type NodeStatus struct {
 }
 
 type Status struct {
-	Release        Manifest     `json:"release"`
-	ChunkCount     int          `json:"chunk_count"`
-	Phase          string       `json:"phase"`
-	OriginBytes    int64        `json:"origin_bytes"`
-	OriginRequests int64        `json:"origin_requests"`
-	Nodes          []NodeStatus `json:"nodes"`
+	Release        Manifest           `json:"release"`
+	ChunkCount     int                `json:"chunk_count"`
+	Phase          string             `json:"phase"`
+	Promotion      PromotionReadiness `json:"promotion"`
+	OriginBytes    int64              `json:"origin_bytes"`
+	OriginRequests int64              `json:"origin_requests"`
+	Nodes          []NodeStatus       `json:"nodes"`
+}
+
+type PromotionReadiness struct {
+	Allowed bool `json:"allowed"`
+	Staged  int  `json:"staged"`
+	Pilots  int  `json:"pilots"`
 }
 
 type session struct {
@@ -89,6 +97,7 @@ type Coordinator struct {
 	agentToken     string
 	adminToken     string
 	peerTTL        time.Duration
+	requiredPilots map[string]struct{}
 	mu             sync.Mutex
 	phase          string
 	nodes          map[string]session
@@ -96,9 +105,19 @@ type Coordinator struct {
 	originRequests atomic.Int64
 }
 
-func NewCoordinator(dir, agentToken, adminToken string, peerTTL time.Duration) (*Coordinator, error) {
+func NewCoordinator(dir, agentToken, adminToken string, peerTTL time.Duration, requiredPilots ...string) (*Coordinator, error) {
 	if agentToken == "" || adminToken == "" || agentToken == adminToken || peerTTL <= 0 {
 		return nil, errors.New("distinct agent and admin tokens and a positive peer TTL are required")
+	}
+	pilots := make(map[string]struct{}, len(requiredPilots))
+	for _, id := range requiredPilots {
+		if !portableName.MatchString(id) {
+			return nil, fmt.Errorf("invalid required pilot agent ID %q", id)
+		}
+		pilots[id] = struct{}{}
+	}
+	if len(pilots) > maxAgents {
+		return nil, errors.New("required pilot agents exceed fleet capacity")
 	}
 	manifest, err := loadManifest(dir)
 	if err != nil {
@@ -123,7 +142,7 @@ func NewCoordinator(dir, agentToken, adminToken string, peerTTL time.Duration) (
 	}
 	return &Coordinator{
 		manifest: manifest, releaseDir: dir, agentToken: agentToken, adminToken: adminToken,
-		peerTTL: peerTTL, phase: phase, nodes: make(map[string]session),
+		peerTTL: peerTTL, requiredPilots: pilots, phase: phase, nodes: make(map[string]session),
 	}, nil
 }
 
@@ -133,6 +152,7 @@ func (c *Coordinator) Handler() http.Handler {
 	mux.HandleFunc("GET /api/origin/{release}/{index}", auth(c.agentToken, c.origin))
 	mux.HandleFunc("GET /api/status", auth(c.adminToken, c.status))
 	mux.HandleFunc("POST /api/promote", auth(c.adminToken, c.promote))
+	mux.HandleFunc("GET /healthz", c.HealthHandler())
 	files, _ := fs.Sub(dashboard, "web")
 	mux.Handle("GET /", http.FileServerFS(files))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -141,6 +161,53 @@ func (c *Coordinator) Handler() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		mux.ServeHTTP(w, r)
 	})
+}
+
+// HealthHandler checks the origin and, when specified, the fleet this instance manages.
+func (c *Coordinator) HealthHandler(expectedAgents ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if !c.originReady() || !c.fleetReady(expectedAgents) {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, "ok\n")
+	}
+}
+
+func (c *Coordinator) originReady() bool {
+	path := filepath.Join(c.releaseDir, "payload")
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != c.manifest.Size {
+		return false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	var sample [1]byte
+	_, err = file.ReadAt(sample[:], c.manifest.Size-1)
+	return err == nil
+}
+
+func (c *Coordinator) fleetReady(expected []string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	for _, id := range expected {
+		node, exists := c.nodes[id]
+		if !exists || now.Sub(node.seen) > c.peerTTL || node.report.State == "retrying" {
+			return false
+		}
+		if c.eligible(node.report.Ring) {
+			if node.report.ReleaseID != c.manifest.ID || node.report.State == "waiting" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func auth(token string, next http.HandlerFunc) http.HandlerFunc {
@@ -282,6 +349,15 @@ func (c *Coordinator) promote(w http.ResponseWriter, _ *http.Request) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.phase == "pilot" {
+		readiness := c.promotionReadiness(time.Now())
+		if !readiness.Allowed {
+			if readiness.Pilots == 0 {
+				http.Error(w, "At least one pilot agent must check in and stage the update.", http.StatusConflict)
+			} else {
+				http.Error(w, fmt.Sprintf("Wait for all pilot agents to be online and staged (%d of %d ready).", readiness.Staged, readiness.Pilots), http.StatusConflict)
+			}
+			return
+		}
 		err := writeAtomic(filepath.Join(c.releaseDir, "phase"), func(file *os.File) error {
 			_, err := io.WriteString(file, "all")
 			return err
@@ -295,6 +371,29 @@ func (c *Coordinator) promote(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, map[string]string{"phase": c.phase})
 }
 
+// The caller holds c.mu so the status and the promotion decision use one fleet view.
+func (c *Coordinator) promotionReadiness(now time.Time) PromotionReadiness {
+	pilots := make(map[string]struct{}, len(c.requiredPilots))
+	for id := range c.requiredPilots {
+		pilots[id] = struct{}{}
+	}
+	for id, node := range c.nodes {
+		if node.report.Ring == "pilot" {
+			pilots[id] = struct{}{}
+		}
+	}
+	readiness := PromotionReadiness{Pilots: len(pilots)}
+	for id := range pilots {
+		node := c.nodes[id]
+		if node.report.Ring == "pilot" && node.report.State == "staged" &&
+			node.report.ReleaseID == c.manifest.ID && now.Sub(node.seen) <= c.peerTTL {
+			readiness.Staged++
+		}
+	}
+	readiness.Allowed = c.phase == "pilot" && readiness.Pilots > 0 && readiness.Pilots == readiness.Staged
+	return readiness
+}
+
 func (c *Coordinator) status(w http.ResponseWriter, _ *http.Request) {
 	now := time.Now()
 	c.mu.Lock()
@@ -302,7 +401,7 @@ func (c *Coordinator) status(w http.ResponseWriter, _ *http.Request) {
 	release.Chunks = nil
 	result := Status{
 		Release: release, Phase: c.phase, OriginBytes: c.originBytes.Load(), OriginRequests: c.originRequests.Load(),
-		ChunkCount: len(c.manifest.Chunks), Nodes: make([]NodeStatus, 0, len(c.nodes)),
+		ChunkCount: len(c.manifest.Chunks), Promotion: c.promotionReadiness(now), Nodes: make([]NodeStatus, 0, len(c.nodes)),
 	}
 	for _, node := range c.nodes {
 		report := node.report

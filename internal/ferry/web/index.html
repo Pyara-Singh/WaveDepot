@@ -58,9 +58,21 @@
                 <li><code id="release-id"></code></li>
               </ul>
             </div>
-            <button id="promote" class="button button-promote" type="button">Release to stable ring <span aria-hidden="true">↗</span></button>
+            <div id="promotion-controls" class="promotion-controls">
+              <button id="promote" class="button button-promote" type="button" aria-describedby="promotion-readiness">Release to stable ring <span aria-hidden="true">↗</span></button>
+              <p id="promotion-readiness"></p>
+            </div>
           </section>
-          <p id="promotion-feedback" class="feedback" role="status" hidden></p>
+
+          <dialog id="promotion-dialog" aria-labelledby="promotion-title" aria-describedby="promotion-description">
+            <h2 id="promotion-title">Release to the stable ring?</h2>
+            <p id="promotion-description">Stable agents can begin downloading this update as soon as you confirm.</p>
+            <p id="promotion-feedback" class="feedback" role="status" hidden></p>
+            <form method="dialog" class="dialog-actions">
+              <button id="cancel-promotion" class="button" autofocus>Cancel</button>
+              <button id="confirm-promotion" class="button button-primary" type="button">Confirm promotion</button>
+            </form>
+          </dialog>
 
           <dl class="metrics">
             <div class="card metric">
