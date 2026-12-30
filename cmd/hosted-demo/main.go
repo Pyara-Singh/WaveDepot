@@ -28,6 +28,7 @@ func main() {
 }
 
 func run() error {
+	const pilotID = "demo-pilot"
 	admin := os.Getenv("PATCHFERRY_ADMIN_TOKEN")
 	if len(admin) < 32 {
 		return fmt.Errorf("PATCHFERRY_ADMIN_TOKEN must be a deployment-specific secret of at least 32 characters")
@@ -64,7 +65,7 @@ func run() error {
 	if _, err := ferry.Publish(file, release, ferry.DefaultChunkSize); err != nil {
 		return err
 	}
-	coordinator, err := ferry.NewCoordinator(release, agentToken, admin, 30*time.Second)
+	coordinator, err := ferry.NewCoordinator(release, agentToken, admin, 30*time.Second, pilotID)
 	if err != nil {
 		return err
 	}
@@ -94,11 +95,13 @@ func run() error {
 	}
 	start(internal, handler)
 	origin := "http://" + internal.Addr().String()
+	expectedAgents := make([]string, 0, 6)
 	for i := 0; i < 6; i++ {
 		ring, id := "stable", fmt.Sprintf("demo-stable-%d", i)
 		if i == 0 {
-			ring, id = "pilot", "demo-pilot"
+			ring, id = "pilot", pilotID
 		}
+		expectedAgents = append(expectedAgents, id)
 		peer, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return err
@@ -124,11 +127,7 @@ func run() error {
 	public.Handle("GET /dashboard.js", handler)
 	public.Handle("GET /api/status", handler)
 	public.Handle("POST /api/promote", handler)
-	public.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = fmt.Fprintln(w, "ok")
-	})
+	public.HandleFunc("GET /healthz", coordinator.HealthHandler(expectedAgents...))
 	external, err := net.Listen("tcp", ":"+port)
 	if err != nil {
 		return err
