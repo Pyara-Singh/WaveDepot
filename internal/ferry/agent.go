@@ -56,6 +56,8 @@ type Agent struct {
 	report     Report
 }
 
+var errAssignmentChanged = errors.New("rollout assignment changed during assembly")
+
 func NewAgent(config AgentConfig) (*Agent, error) {
 	if !portableName.MatchString(config.ID) || !portableName.MatchString(config.Site) ||
 		(config.Ring != "stable" && config.Ring != "pilot") || config.AgentToken == "" ||
@@ -193,7 +195,13 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 		}
 	}
 	if len(pending) == 0 {
-		if err := a.stage(active); err != nil {
+		err := a.stageWithHeartbeats(ctx, active.manifest.ID, func(ctx context.Context) error {
+			return a.stage(ctx, active)
+		})
+		if errors.Is(err, errAssignmentChanged) {
+			return 0, nil
+		}
+		if err != nil {
 			return 0, err
 		}
 		a.report.State = "staged"
@@ -202,6 +210,34 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 	}
 	a.report.State = "downloading"
 	return 0, a.download(ctx, active, pending, assignment.Peers)
+}
+
+func (a *Agent) stageWithHeartbeats(ctx context.Context, releaseID string, assemble func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		result <- assemble(ctx)
+		cancel()
+	}()
+
+	ticker := time.NewTicker(a.config.Poll)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-result:
+			return err
+		case <-ctx.Done():
+			return <-result
+		case <-ticker.C:
+			assignment, err := a.heartbeat(ctx)
+			if err == nil && assignment.ReleaseID != releaseID {
+				cancel()
+				<-result
+				return errAssignmentChanged
+			}
+		}
+	}
 }
 
 func (a *Agent) heartbeat(ctx context.Context) (Assignment, error) {
@@ -379,11 +415,14 @@ func stagedFileMatches(release *localRelease) bool {
 	return err == nil && length == release.manifest.Size && hex.EncodeToString(digest.Sum(nil)) == release.manifest.SHA256
 }
 
-func (a *Agent) stage(release *localRelease) error {
+func (a *Agent) stage(ctx context.Context, release *localRelease) error {
 	return writeAtomic(release.output, func(output *os.File) error {
 		digest := sha256.New()
 		writer := io.MultiWriter(output, digest)
 		for index := range release.ready {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			data, err := readChunk(release, index)
 			if err != nil || !release.manifest.verifyChunk(index, data) {
 				a.mu.Lock()
@@ -398,6 +437,6 @@ func (a *Agent) stage(release *localRelease) error {
 		if hex.EncodeToString(digest.Sum(nil)) != release.manifest.SHA256 {
 			return errors.New("assembled artifact failed SHA-256 verification")
 		}
-		return nil
+		return ctx.Err()
 	})
 }
