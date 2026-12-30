@@ -288,6 +288,7 @@ func benchmark(t *testing.T, exe string, artifact []byte, agents int, originOnly
 		if status := f.status(); status.OriginBytes != 0 || status.Phase != "pilot" {
 			t.Fatalf("stable agents received bytes before promotion: %+v", status)
 		}
+		f.check("POST", "/api/promote", adminToken, nil, http.StatusConflict)
 		started := time.Now()
 		f.launch("pilot", "lab", "pilot", filepath.Join(root, "pilot"), originOnly)
 		f.wait("pilot", "staged")

@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -76,6 +77,7 @@ func serve(ctx context.Context, args []string) error {
 	cert := flags.String("tls-cert", "", "coordinator TLS certificate (PEM)")
 	key := flags.String("tls-key", "", "coordinator TLS private key (PEM)")
 	peerTTL := flags.Duration("peer-ttl", 30*time.Second, "time before an agent is considered offline")
+	pilotAgents := flags.String("pilot-agents", "", "comma-separated pilot IDs required for promotion")
 	if err := parse(flags, args); err != nil {
 		return err
 	}
@@ -93,7 +95,14 @@ func serve(ctx context.Context, args []string) error {
 	if *cert == "" && !ip.IsLoopback() {
 		return errors.New("the coordinator requires TLS when listening outside loopback")
 	}
-	coordinator, err := ferry.NewCoordinator(*release, os.Getenv("PATCHFERRY_AGENT_TOKEN"), os.Getenv("PATCHFERRY_ADMIN_TOKEN"), *peerTTL)
+	var requiredPilots []string
+	if *pilotAgents != "" {
+		requiredPilots = strings.Split(*pilotAgents, ",")
+		for index := range requiredPilots {
+			requiredPilots[index] = strings.TrimSpace(requiredPilots[index])
+		}
+	}
+	coordinator, err := ferry.NewCoordinator(*release, os.Getenv("PATCHFERRY_AGENT_TOKEN"), os.Getenv("PATCHFERRY_ADMIN_TOKEN"), *peerTTL, requiredPilots...)
 	if err != nil {
 		return err
 	}

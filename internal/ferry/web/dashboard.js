@@ -3,6 +3,10 @@
 const element = (id) => document.getElementById(id);
 const search = element("search");
 const ringFilter = element("ring-filter");
+const promotionDialog = element("promotion-dialog");
+const promotionButton = element("promote");
+const confirmPromotion = element("confirm-promotion");
+const cancelPromotion = element("cancel-promotion");
 let session;
 let status;
 
@@ -47,6 +51,9 @@ async function request(path, token, method = "GET") {
     if (response.status === 401) {
       throw new Error("Check the coordinator admin token.");
     }
+    if (path === "promote" && response.status === 409) {
+      throw new Error((await response.text()).trim());
+    }
     throw new Error(`Coordinator returned HTTP ${response.status}.`);
   }
   return response.json();
@@ -65,7 +72,7 @@ function render(next) {
   element("release-chunks").textContent = `${chunks} ${chunks === 1 ? "chunk" : "chunks"}`;
   element("release-id").textContent = release.id.slice(0, 12);
   element("release-id").title = release.id;
-  element("promote").hidden = phase !== "pilot";
+  renderPromotion();
   element("online").textContent = `${online} / ${nodes.length}`;
   element("staged").textContent = `${staged.length} / ${nodes.length}`;
   element("origin").textContent = formatBytes(originBytes);
@@ -89,6 +96,21 @@ function render(next) {
     element(`${ring}-count`).textContent = `${ready} / ${count} staged`;
   }
   renderFleet();
+}
+
+function renderPromotion() {
+  const readiness = status.promotion;
+  element("promotion-controls").hidden = status.phase !== "pilot";
+  promotionButton.disabled = !readiness.allowed;
+  confirmPromotion.disabled = !readiness.allowed || Boolean(session?.promoting);
+  element("promotion-readiness").textContent = readiness.pilots
+    ? `${readiness.staged} / ${readiness.pilots} pilots online and staged`
+    : "Waiting for a pilot agent.";
+  if (promotionDialog.open && status.phase !== "pilot") {
+    promotionDialog.close();
+  } else if (promotionDialog.open && !readiness.allowed) {
+    message("promotion-feedback", "Wait for all pilot agents to be online and staged.");
+  }
 }
 
 function renderFleet() {
@@ -211,19 +233,32 @@ element("disconnect").addEventListener("click", () => {
   element("token").focus();
 });
 
-element("promote").addEventListener("click", async (event) => {
-  const button = event.currentTarget;
+promotionButton.addEventListener("click", () => {
+  message("promotion-feedback");
+  promotionDialog.showModal();
+});
+
+promotionDialog.addEventListener("cancel", (event) => {
+  if (session?.promoting) event.preventDefault();
+});
+
+confirmPromotion.addEventListener("click", async () => {
   const current = session;
-  button.disabled = true;
+  current.promoting = true;
+  confirmPromotion.disabled = true;
+  cancelPromotion.disabled = true;
   message("promotion-feedback");
   try {
     await request("promote", current.token, "POST");
+    promotionDialog.close();
     await current.pending;
     if (current === session) await refresh(current);
   } catch (error) {
     if (current === session) message("promotion-feedback", error.message);
   } finally {
-    button.disabled = false;
+    current.promoting = false;
+    cancelPromotion.disabled = false;
+    if (current === session) renderPromotion();
   }
 });
 
