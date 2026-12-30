@@ -70,3 +70,9 @@ The suite builds the CLI, starts real coordinator and agent processes on loopbac
 In a 50-agent loopback run with a 12,583,035-byte artifact, origin traffic fell from 629,151,750 bytes to 12,583,035 bytes, a **98% reduction**.
 
 Loopback isolates the delivery mechanism. The byte counts show how much traffic reached the origin, while rollout times depend on link capacity, disk performance, cache warmup, and concurrent load.
+
+## Hosted portfolio demo (Render)
+
+The hosted command publishes an **8 MiB synthetic update** and runs one pilot and five stable agents over private loopback connections. Render provides HTTPS at the public edge. The browser dashboard and authenticated operator status/promotion endpoints are public-facing; enrollment, origin chunks, and peer endpoints are not exposed. This is a real local peer-assisted delivery demonstration inside a single free instance, not proof of cross-site Internet peer reachability. The demo is ephemeral and resets on instance restart or free-plan spin-down; never use it for real fleet updates.
+
+Render build: `go build -o patchferry-hosted ./cmd/hosted-demo`; start: `./patchferry-hosted`; health check: `/healthz`. Set a strong, distinct `PATCHFERRY_ADMIN_TOKEN` (at least 32 characters) in Render's secret environment fields. The demo creates its own internal agent token; never commit or log credentials. Connect in the dashboard with the admin token and promote once the pilot is staged.
