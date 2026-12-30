@@ -1,10 +1,10 @@
 "use strict";
 
 const element = (id) => document.getElementById(id);
-const feedback = element("feedback");
-let token = "";
-let timer;
-let refreshing = false;
+const search = element("search");
+const ringFilter = element("ring-filter");
+let session;
+let status;
 
 function formatBytes(bytes) {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -17,7 +17,26 @@ function formatBytes(bytes) {
   return `${value.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
-async function request(path, method = "GET") {
+function message(id, text = "") {
+  const banner = element(id);
+  banner.textContent = text;
+  banner.hidden = !text;
+}
+
+function setConnection(state, label) {
+  const connection = element("connection");
+  connection.dataset.state = state;
+  connection.textContent = label;
+}
+
+function showRollout(connected) {
+  element("access").hidden = connected;
+  for (const id of ["rollout", "disconnect", "navigation"]) {
+    element(id).hidden = !connected;
+  }
+}
+
+async function request(path, token, method = "GET") {
   const response = await fetch(`/api/${path}`, {
     method,
     headers: { Authorization: `Bearer ${token}` },
@@ -25,74 +44,198 @@ async function request(path, method = "GET") {
     signal: AbortSignal.timeout(5000),
   });
   if (!response.ok) {
-    const message = response.status === 401 ? "Check the coordinator admin token." : `Coordinator returned HTTP ${response.status}.`;
-    throw new Error(message);
+    if (response.status === 401) {
+      throw new Error("Check the coordinator admin token.");
+    }
+    throw new Error(`Coordinator returned HTTP ${response.status}.`);
   }
   return response.json();
 }
 
-function render(status) {
-  element("artifact").textContent = status.release.name;
-  element("phase").textContent = status.phase === "pilot" ? "Pilot ring" : "All rings";
-  element("details").textContent = `${formatBytes(status.release.size)} · ${status.chunk_count} chunks · ${status.release.id.slice(0, 12)}`;
-  element("promote").hidden = status.phase !== "pilot";
-  element("online").textContent = `${status.nodes.filter((node) => node.online).length} / ${status.nodes.length}`;
-  element("staged").textContent = status.nodes.filter((node) => node.state === "staged").length;
-  element("origin").textContent = formatBytes(status.origin_bytes);
-  element("peers").textContent = formatBytes(status.nodes.reduce((total, node) => total + node.peer_bytes, 0));
-  element("empty").hidden = status.nodes.length > 0;
-  element("fleet-table").hidden = status.nodes.length === 0;
+function render(next) {
+  status = next;
+  const { release, phase, nodes, origin_bytes: originBytes, chunk_count: chunks } = status;
+  const peerBytes = nodes.reduce((total, node) => total + node.peer_bytes, 0);
+  const staged = nodes.filter((node) => node.state === "staged");
+  const online = nodes.filter((node) => node.online).length;
 
-  const rows = status.nodes.map((node) => {
-    const row = document.createElement("tr");
-    const state = node.online ? node.state : "offline";
-    const labels = ["id", "site", "ring"].map((property) => node[property]);
-    const values = [...labels, state, `${node.ready} / ${status.chunk_count}`, formatBytes(node.peer_bytes), node.peer_failures];
-    for (const value of values) {
-      const cell = row.insertCell();
-      cell.textContent = value;
-    }
-    row.cells[3].className = state;
-    return row;
-  });
-  element("nodes").replaceChildren(...rows);
+  element("artifact").textContent = release.name;
+  element("phase").textContent = phase === "pilot" ? "Pilot ring" : "All rings";
+  element("release-size").textContent = formatBytes(release.size);
+  element("release-chunks").textContent = `${chunks} ${chunks === 1 ? "chunk" : "chunks"}`;
+  element("release-id").textContent = release.id.slice(0, 12);
+  element("release-id").title = release.id;
+  element("promote").hidden = phase !== "pilot";
+  element("online").textContent = `${online} / ${nodes.length}`;
+  element("staged").textContent = `${staged.length} / ${nodes.length}`;
+  element("origin").textContent = formatBytes(originBytes);
+  element("peers").textContent = formatBytes(peerBytes);
+
+  const total = originBytes + peerBytes;
+  const share = total ? (peerBytes / total) * 100 : 0;
+  const meter = element("transfer-bar");
+  meter.hidden = !total;
+  meter.value = share;
+  element("transfer-summary").textContent = total ? `${Math.round(share)}% of transferred bytes came from LAN peers.` : "Waiting for the first transfer.";
+  element("transfer-origin").textContent = formatBytes(originBytes);
+  element("transfer-peers").textContent = formatBytes(peerBytes);
+
+  for (const ring of ["pilot", "stable"]) {
+    const count = nodes.filter((node) => node.ring === ring).length;
+    const ready = staged.filter((node) => node.ring === ring).length;
+    const progress = element(`${ring}-progress`);
+    progress.max = Math.max(1, count);
+    progress.value = ready;
+    element(`${ring}-count`).textContent = `${ready} / ${count} staged`;
+  }
+  renderFleet();
 }
 
-async function refresh() {
-  if (refreshing) return;
-  refreshing = true;
+function renderFleet() {
+  if (!status) return;
+  const query = search.value.trim().toLowerCase();
+  const ring = ringFilter.value;
+  const visible = status.nodes.filter((node) =>
+    (!ring || node.ring === ring) &&
+    (!query || node.id.toLowerCase().includes(query) || node.site.toLowerCase().includes(query))
+  );
+  const count = status.nodes.length;
+  element("fleet-count").textContent = query || ring ? `Showing ${visible.length} of ${count} agents` : `${count} enrolled`;
+  const empty = element("empty");
+  empty.textContent = count ? "No agents match your filters." : "Waiting for an agent to check in.";
+  empty.hidden = visible.length !== 0;
+  element("fleet-table").hidden = visible.length === 0;
+  element("nodes").replaceChildren(...visible.map((node) => fleetRow(node, status.chunk_count)));
+}
+
+function agentState(node, total) {
+  if (!node.online) return "offline";
+  if (node.state === "downloading" && node.ready === total) return "assembling";
+  return node.state;
+}
+
+function fleetRow(node, total) {
+  const row = document.createElement("tr");
+  for (const [value, className] of [[node.id, "agent-name"], [node.site, "site-name"]]) {
+    const text = document.createElement("span");
+    text.className = className;
+    text.textContent = value;
+    text.title = value;
+    row.insertCell().append(text);
+  }
+  row.insertCell().textContent = node.ring === "pilot" ? "Pilot" : "Stable";
+
+  const state = agentState(node, total);
+  const label = document.createElement("span");
+  label.className = `state ${state}`;
+  label.textContent = state[0].toUpperCase() + state.slice(1);
+  row.insertCell().append(label);
+
+  const chunkCell = row.insertCell();
+  const progress = document.createElement("div");
+  progress.className = "chunk-progress";
+  const meter = document.createElement("progress");
+  meter.className = "meter";
+  meter.max = Math.max(1, total);
+  meter.value = node.ready;
+  meter.setAttribute("aria-hidden", "true");
+  progress.append(meter, `${node.ready} / ${total}`);
+  chunkCell.append(progress);
+
+  for (const value of [formatBytes(node.peer_bytes), node.peer_failures]) {
+    const cell = row.insertCell();
+    cell.className = "numeric";
+    cell.textContent = value;
+  }
+  return row;
+}
+
+function refresh(current) {
+  if (!current.pending) {
+    current.pending = refreshStatus(current).finally(() => { current.pending = null; });
+  }
+  return current.pending;
+}
+
+async function refreshStatus(current) {
   try {
-    render(await request("status"));
-    element("rollout").hidden = false;
-    element("connect").hidden = true;
-    feedback.textContent = "";
+    const next = await request("status", current.token);
+    if (current !== session) return false;
+    render(next);
+    showRollout(true);
+    setConnection("connected", "Connected");
+    message("feedback");
+    return true;
   } catch (error) {
-    feedback.textContent = error.message;
-  } finally {
-    refreshing = false;
+    if (current === session) {
+      setConnection(status ? "reconnecting" : "disconnected", status ? "Reconnecting" : "Disconnected");
+      message(status ? "feedback" : "login-feedback", error.message);
+    }
+    return false;
   }
 }
 
 element("connect").addEventListener("submit", async (event) => {
   event.preventDefault();
-  token = element("token").value.trim();
-  await refresh();
-  if (!element("rollout").hidden) {
-    element("token").value = "";
-    clearInterval(timer);
-    timer = setInterval(refresh, 1500);
-  }
-});
-
-element("promote").addEventListener("click", async (event) => {
-  const button = event.currentTarget;
+  const input = element("token");
+  const button = element("connect-button");
+  if (button.disabled) return;
+  const current = { token: input.value.trim() };
+  session = current;
   button.disabled = true;
+  message("login-feedback");
+  setConnection("disconnected", "Connecting");
   try {
-    await request("promote", "POST");
-    await refresh();
-  } catch (error) {
-    feedback.textContent = error.message;
+    if (await refresh(current)) {
+      input.value = "";
+      current.timer = setInterval(() => refresh(current), 1500);
+      element("rollout-title").focus();
+      if (location.hash === "#fleet") element("fleet").scrollIntoView();
+    }
   } finally {
     button.disabled = false;
   }
 });
+
+element("disconnect").addEventListener("click", () => {
+  clearInterval(session?.timer);
+  session = undefined;
+  status = undefined;
+  search.value = "";
+  ringFilter.value = "";
+  element("nodes").replaceChildren();
+  message("feedback");
+  message("promotion-feedback");
+  showRollout(false);
+  setConnection("disconnected", "Disconnected");
+  element("token").focus();
+});
+
+element("promote").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const current = session;
+  button.disabled = true;
+  message("promotion-feedback");
+  try {
+    await request("promote", current.token, "POST");
+    await current.pending;
+    if (current === session) await refresh(current);
+  } catch (error) {
+    if (current === session) message("promotion-feedback", error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function markNavigation() {
+  const active = location.hash === "#fleet" ? "#fleet" : "#main";
+  for (const link of element("navigation").querySelectorAll("a")) {
+    if (link.getAttribute("href") === active) link.setAttribute("aria-current", "location");
+    else link.removeAttribute("aria-current");
+  }
+}
+
+search.addEventListener("input", renderFleet);
+ringFilter.addEventListener("change", renderFleet);
+window.addEventListener("hashchange", markNavigation);
+markNavigation();

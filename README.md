@@ -4,6 +4,8 @@ PatchFerry distributes large update files to machines at a school, lab, or branc
 
 The Go binary contains the publisher, coordinator, agent, and web dashboard. Each coordinator serves one immutable release snapshot. Agents stage the verified artifact under `<data>/staged/<release-id>/<filename>`, where an existing installer or deployment tool can pick it up. The installer owns activation, rollback, and any platform-specific signature checks.
 
+The rollout console adapts its sidebar, summary cards, and fleet table from the [Tabler Vertical Dashboard demo](https://preview.tabler.io/layout-vertical.html).
+
 ## Try a local rollout
 
 Use Go 1.23 or later. These commands use PowerShell from the project directory.

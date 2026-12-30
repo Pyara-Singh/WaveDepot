@@ -3,55 +3,146 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
+    <meta name="color-scheme" content="light">
     <title>PatchFerry · Rollout console</title>
     <link rel="stylesheet" href="/style.css">
     <script src="/dashboard.js" defer></script>
   </head>
   <body>
-    <main>
-      <header class="mast">
-        <a class="brand" href="/">Patch<span>Ferry</span></a>
-        <p>Rollout console</p>
-      </header>
-      <form id="connect" class="connect">
-        <label for="token">Coordinator admin token</label>
-        <div class="actions">
-          <input id="token" type="password" autocomplete="off" required>
-          <button>Connect</button>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <aside class="sidebar">
+      <a class="brand" href="#main">
+        <span class="brand-mark" aria-hidden="true"><span></span></span>
+        <span>PatchFerry</span>
+      </a>
+      <nav id="navigation" class="navigation" aria-label="Console" hidden>
+        <a href="#main" class="nav-item" aria-current="location"><span class="icon icon-overview" aria-hidden="true"></span>Overview</a>
+        <a href="#fleet" class="nav-item"><span class="icon icon-fleet" aria-hidden="true"></span>Fleet</a>
+      </nav>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <span class="console-title">Rollout console</span>
+        <div class="session">
+          <span id="connection" class="connection" data-state="disconnected">Disconnected</span>
+          <button id="disconnect" class="button button-quiet" type="button" hidden>Disconnect</button>
         </div>
-      </form>
-      <p id="feedback" role="status"></p>
-      <section id="rollout" hidden>
-        <header class="release">
-          <div>
-            <p id="phase" class="phase"></p>
-            <h1 id="artifact"></h1>
-            <p id="details"></p>
-          </div>
-          <button id="promote" type="button">Release to stable ring</button>
-        </header>
-        <dl class="metrics">
-          <div><dt>Online / enrolled</dt><dd id="online"></dd></div>
-          <div><dt>Verified and staged</dt><dd id="staged"></dd></div>
-          <div><dt>Origin sent</dt><dd id="origin"></dd></div>
-          <div><dt>LAN peers delivered</dt><dd id="peers"></dd></div>
-        </dl>
-        <section class="fleet">
-          <h2>Fleet</h2>
-          <p id="empty">Waiting for an agent to check in.</p>
-          <div class="table-scroll" id="fleet-table" hidden>
-            <table>
-              <thead><tr>
-                <th scope="col">Agent</th><th scope="col">Site</th><th scope="col">Ring</th>
-                <th scope="col">Status</th><th scope="col">Verified chunks</th>
-                <th scope="col">Peer received</th><th scope="col">Peer failures</th>
-              </tr></thead>
-              <tbody id="nodes"></tbody>
-            </table>
-          </div>
+      </header>
+
+      <main id="main" tabindex="-1">
+        <p id="feedback" class="feedback" role="status" hidden></p>
+
+        <section id="access" class="access card" aria-labelledby="connect-title">
+          <span class="access-mark" aria-hidden="true"><span class="icon icon-lock"></span></span>
+          <h1 id="connect-title">Connect to PatchFerry</h1>
+          <p>Use this coordinator’s admin token to view and manage its rollout.</p>
+          <form id="connect">
+            <label for="token">Coordinator admin token</label>
+            <input id="token" name="token" type="password" autocomplete="off" required>
+            <p id="login-feedback" class="feedback" role="status" hidden></p>
+            <button id="connect-button" class="button button-primary" type="submit">Connect</button>
+          </form>
         </section>
-      </section>
-    </main>
+
+        <section id="rollout" aria-labelledby="rollout-title" hidden>
+          <h1 id="rollout-title" tabindex="-1">Rollout overview</h1>
+
+          <section class="release" aria-labelledby="artifact">
+            <div class="release-info">
+              <div class="release-labels"><span>Active release</span><span id="phase" class="phase"></span></div>
+              <h2 id="artifact"></h2>
+              <ul class="release-details" aria-label="Release details">
+                <li id="release-size"></li>
+                <li id="release-chunks"></li>
+                <li><code id="release-id"></code></li>
+              </ul>
+            </div>
+            <button id="promote" class="button button-promote" type="button">Release to stable ring <span aria-hidden="true">↗</span></button>
+          </section>
+          <p id="promotion-feedback" class="feedback" role="status" hidden></p>
+
+          <dl class="metrics">
+            <div class="card metric">
+              <dt>Agents online <span class="metric-icon metric-sky" aria-hidden="true"><span class="icon icon-fleet"></span></span></dt>
+              <dd id="online"></dd>
+            </div>
+            <div class="card metric">
+              <dt>Verified and staged <span class="metric-icon metric-mint" aria-hidden="true"><span class="icon icon-check"></span></span></dt>
+              <dd id="staged"></dd>
+            </div>
+            <div class="card metric">
+              <dt>Origin sent <span class="metric-icon metric-indigo" aria-hidden="true"><span class="icon icon-origin"></span></span></dt>
+              <dd id="origin"></dd>
+            </div>
+            <div class="card metric">
+              <dt>LAN peers delivered <span class="metric-icon metric-mint" aria-hidden="true"><span class="icon icon-peer"></span></span></dt>
+              <dd id="peers"></dd>
+            </div>
+          </dl>
+
+          <div class="details-grid">
+            <section class="card detail-card" aria-labelledby="transfer-title">
+              <h2 id="transfer-title">Transfer sources</h2>
+              <p id="transfer-summary" class="detail-copy"></p>
+              <progress id="transfer-bar" class="meter transfer-meter" max="100" value="0" aria-label="Percentage delivered by LAN peers" hidden></progress>
+              <dl class="transfer-legend">
+                <div><dt><span class="key key-origin"></span>Origin</dt><dd id="transfer-origin"></dd></div>
+                <div><dt><span class="key key-peers"></span>LAN peers</dt><dd id="transfer-peers"></dd></div>
+              </dl>
+            </section>
+
+            <section class="card detail-card" aria-labelledby="ring-title">
+              <h2 id="ring-title">Deployment rings</h2>
+              <div class="ring">
+                <div class="ring-heading"><label for="pilot-progress">Pilot</label><span id="pilot-count"></span></div>
+                <progress id="pilot-progress" class="meter" max="1" value="0" aria-describedby="pilot-count"></progress>
+              </div>
+              <div class="ring">
+                <div class="ring-heading"><label for="stable-progress">Stable</label><span id="stable-count"></span></div>
+                <progress id="stable-progress" class="meter" max="1" value="0" aria-describedby="stable-count"></progress>
+              </div>
+            </section>
+          </div>
+
+          <section id="fleet" class="card fleet" aria-labelledby="fleet-title">
+            <div class="fleet-header">
+              <div>
+                <h2 id="fleet-title">Fleet</h2>
+                <p id="fleet-count"></p>
+              </div>
+              <div class="fleet-controls">
+                <div class="search-field">
+                  <label class="sr-only" for="search">Search agents or sites</label>
+                  <span class="icon icon-search" aria-hidden="true"></span>
+                  <input id="search" type="search" placeholder="Search agents or sites" autocomplete="off">
+                </div>
+                <div>
+                  <label class="sr-only" for="ring-filter">Filter by ring</label>
+                  <select id="ring-filter">
+                    <option value="">All rings</option>
+                    <option value="pilot">Pilot ring</option>
+                    <option value="stable">Stable ring</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+            <p class="fleet-empty" id="empty" hidden></p>
+            <div class="table-scroll" id="fleet-table" role="region" aria-label="Fleet table" tabindex="0" hidden>
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Agent</th><th scope="col">Site</th><th scope="col">Ring</th>
+                    <th scope="col">Status</th><th scope="col">Verified chunks</th>
+                    <th scope="col" class="numeric">Peer received</th><th scope="col" class="numeric">Peer failures</th>
+                  </tr>
+                </thead>
+                <tbody id="nodes"></tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+      </main>
+    </div>
   </body>
 </html>
