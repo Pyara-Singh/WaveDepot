@@ -395,6 +395,11 @@ func (c *Coordinator) promotionReadiness(now time.Time) PromotionReadiness {
 }
 
 func (c *Coordinator) status(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, c.Snapshot())
+}
+
+// Snapshot returns the same fleet measurements as the authenticated status endpoint.
+func (c *Coordinator) Snapshot() Status {
 	now := time.Now()
 	c.mu.Lock()
 	release := c.manifest
@@ -417,7 +422,7 @@ func (c *Coordinator) status(w http.ResponseWriter, _ *http.Request) {
 	}
 	c.mu.Unlock()
 	sort.Slice(result.Nodes, func(i, j int) bool { return result.Nodes[i].ID < result.Nodes[j].ID })
-	writeJSON(w, result)
+	return result
 }
 
 func writeJSON(w http.ResponseWriter, value any) {

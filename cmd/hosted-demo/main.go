@@ -1,11 +1,9 @@
-// Command hosted-demo runs an isolated synthetic fleet behind Render's HTTPS edge.
-// The LAN coordinator and peer endpoints listen only on loopback.
+// Command hosted-demo runs synthetic PatchFerry fleets behind Render's HTTPS edge.
 package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	randv2 "math/rand/v2"
@@ -17,8 +15,6 @@ import (
 	"strconv"
 	"syscall"
 	"time"
-
-	"patchferry/internal/ferry"
 )
 
 func main() {
@@ -28,7 +24,6 @@ func main() {
 }
 
 func run() error {
-	const pilotID = "demo-pilot"
 	admin := os.Getenv("PATCHFERRY_ADMIN_TOKEN")
 	if len(admin) < 32 {
 		return fmt.Errorf("PATCHFERRY_ADMIN_TOKEN must be a deployment-specific secret of at least 32 characters")
@@ -37,103 +32,70 @@ func run() error {
 	if port == "" {
 		port = "10000"
 	}
-	n, err := strconv.Atoi(port)
-	if err != nil || n < 1 || n > 65535 {
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 		return fmt.Errorf("invalid PORT")
 	}
-	var token [32]byte
-	if _, err := rand.Read(token[:]); err != nil {
-		return err
-	}
-	agentToken := hex.EncodeToString(token[:])
 	root, err := os.MkdirTemp("", "patchferry-hosted-demo-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(root)
-	// Deterministic, harmless synthetic data; not a real installer or customer artifact.
+	source := filepath.Join(root, "synthetic-update.bin")
 	payload := make([]byte, 8<<20)
-	source := randv2.New(randv2.NewPCG(27, 2026))
+	generator := randv2.New(randv2.NewPCG(27, 2026))
 	for i := range payload {
-		payload[i] = byte(source.Uint32())
+		payload[i] = byte(generator.Uint32())
 	}
-	file := filepath.Join(root, "synthetic-update.bin")
-	if err := os.WriteFile(file, payload, 0600); err != nil {
+	if err := os.WriteFile(source, payload, 0600); err != nil {
 		return err
 	}
-	release := filepath.Join(root, "release")
-	if _, err := ferry.Publish(file, release, ferry.DefaultChunkSize); err != nil {
-		return err
-	}
-	coordinator, err := ferry.NewCoordinator(release, agentToken, admin, 30*time.Second, pilotID)
-	if err != nil {
-		return err
-	}
+
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	handler := coordinator.Handler()
-	listeners := []*http.Server{}
-	defer func() {
-		cancel()
-		for _, s := range listeners {
-			_ = s.Close()
+	operator, err := startFleet(ctx, root, source, admin)
+	if err != nil {
+		return err
+	}
+	defer operator.close()
+	demos := newDemoManager(ctx, root, source, demoDefaults)
+	defer demos.close()
+	server := newHTTPServer(publicHandler(operator, demos))
+	listener, err := net.Listen("tcp", net.JoinHostPort(os.Getenv("PATCHFERRY_BIND_HOST"), port))
+	if err != nil {
+		return err
+	}
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-operator.ctx.Done():
 		}
+		_ = server.Close()
 	}()
-	start := func(l net.Listener, h http.Handler) {
-		s := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute}
-		listeners = append(listeners, s)
-		go func() {
-			if e := s.Serve(l); e != nil && e != http.ErrServerClosed {
-				log.Printf("demo listener failed: %v", e)
-				cancel()
-			}
-		}()
+	log.Printf("PatchFerry hosted demo serving %s with up to %d visitor fleets", listener.Addr(), demoDefaults.maxFleets)
+	err = server.Serve(listener)
+	cancel()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
 	}
-	internal, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
+	return err
+}
+
+func publicHandler(operator *fleet, demos *demoManager) http.Handler {
+	mux := http.NewServeMux()
+	for _, route := range []string{
+		"GET /{$}", "GET /index.html", "GET /style.css", "GET /dashboard.js",
+		"GET /api/status", "POST /api/promote",
+	} {
+		mux.Handle(route, operator.handler)
 	}
-	start(internal, handler)
-	origin := "http://" + internal.Addr().String()
-	expectedAgents := make([]string, 0, 6)
-	for i := 0; i < 6; i++ {
-		ring, id := "stable", fmt.Sprintf("demo-stable-%d", i)
-		if i == 0 {
-			ring, id = "pilot", pilotID
-		}
-		expectedAgents = append(expectedAgents, id)
-		peer, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return err
-		}
-		agent, err := ferry.NewAgent(ferry.AgentConfig{
-			ID: id, Site: "hosted-demo", Ring: ring, Coordinator: origin, AgentToken: agentToken,
-			DataDir: filepath.Join(root, id), Port: peer.Addr().(*net.TCPAddr).Port,
-			Parallel: 4, Poll: time.Second,
-		})
-		if err != nil {
-			_ = peer.Close()
-			return err
-		}
-		start(peer, agent.Handler())
-		go agent.Run(ctx)
+	demos.register(mux)
+	mux.Handle("GET /healthz", operator.guard(operator.coordinator.HealthHandler(fleetIDs[:]...)))
+	return mux
+}
+
+func newHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second,
+		WriteTimeout: 30 * time.Second, IdleTimeout: time.Minute,
 	}
-	// Render provides public TLS termination. Only dashboard assets and authenticated
-	// operator APIs are routed here; enrollment, origin chunks, and peers stay private.
-	public := http.NewServeMux()
-	public.Handle("GET /{$}", handler)
-	public.Handle("GET /index.html", handler)
-	public.Handle("GET /style.css", handler)
-	public.Handle("GET /dashboard.js", handler)
-	public.Handle("GET /api/status", handler)
-	public.Handle("POST /api/promote", handler)
-	public.HandleFunc("GET /healthz", coordinator.HealthHandler(expectedAgents...))
-	external, err := net.Listen("tcp", ":"+port)
-	if err != nil {
-		return err
-	}
-	start(external, public)
-	log.Printf("PatchFerry hosted synthetic demo serving %s (6 loopback agents)", external.Addr())
-	<-ctx.Done()
-	return nil
 }

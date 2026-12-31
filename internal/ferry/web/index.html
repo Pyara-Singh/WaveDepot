@@ -33,6 +33,32 @@
       <main id="main" tabindex="-1">
         <p id="feedback" class="feedback" role="status" hidden></p>
 
+        <section id="demo-landing" class="demo-landing" aria-labelledby="demo-title" hidden>
+          <div class="demo-hero">
+            <p class="demo-label">Interactive Demo</p>
+            <h1 id="demo-title">See a peer-assisted update roll out.</h1>
+            <p>Start a private run with six synthetic agents on this server. They exchange an 8 MiB test file over loopback, then show you the bytes they fetched from peers and the origin.</p>
+            <div class="demo-actions">
+              <button id="start-demo" class="button button-promote" type="button">Run interactive demo <span aria-hidden="true">↗</span></button>
+              <button id="operator-entry" class="button" type="button">Operator sign-in</button>
+            </div>
+          </div>
+          <div class="demo-walkthrough">
+            <article class="card">
+              <h2>Pilot ring</h2>
+              <p>One agent downloads and verifies the update while five stable agents wait.</p>
+            </article>
+            <article class="card">
+              <h2>Stable promotion</h2>
+              <p>Promote the staged pilot to release the update to the remaining agents.</p>
+            </article>
+            <article class="card">
+              <h2>Measured savings</h2>
+              <p>See verified chunks and compare origin traffic with six direct downloads.</p>
+            </article>
+          </div>
+        </section>
+
         <section id="access" class="access card" aria-labelledby="connect-title">
           <span class="access-mark" aria-hidden="true"><span class="icon icon-lock"></span></span>
           <h1 id="connect-title">Connect to PatchFerry</h1>
@@ -43,10 +69,19 @@
             <p id="login-feedback" class="feedback" role="status" hidden></p>
             <button id="connect-button" class="button button-primary" type="submit">Connect</button>
           </form>
+          <button id="back-to-demo" class="button button-quiet" type="button" hidden>Back to Interactive Demo</button>
         </section>
 
         <section id="rollout" aria-labelledby="rollout-title" hidden>
           <h1 id="rollout-title" tabindex="-1">Rollout overview</h1>
+          <div id="demo-context" class="demo-context card" hidden>
+            <div>
+              <strong>Interactive Demo</strong>
+              <p>Six synthetic loopback agents on one server. This run expires automatically.</p>
+              <p id="demo-step"></p>
+            </div>
+            <button id="restart-demo" class="button" type="button">Run demo again</button>
+          </div>
 
           <section class="release" aria-labelledby="artifact">
             <div class="release-info">
@@ -88,7 +123,7 @@
               <dd id="origin"></dd>
             </div>
             <div class="card metric">
-              <dt>LAN peers delivered <span class="metric-icon metric-mint" aria-hidden="true"><span class="icon icon-peer"></span></span></dt>
+              <dt><span id="peer-card-label">LAN peers delivered</span> <span class="metric-icon metric-mint" aria-hidden="true"><span class="icon icon-peer"></span></span></dt>
               <dd id="peers"></dd>
             </div>
           </dl>
@@ -100,8 +135,9 @@
               <progress id="transfer-bar" class="meter transfer-meter" max="100" value="0" aria-label="Percentage delivered by LAN peers" hidden></progress>
               <dl class="transfer-legend">
                 <div><dt><span class="key key-origin"></span>Origin</dt><dd id="transfer-origin"></dd></div>
-                <div><dt><span class="key key-peers"></span>LAN peers</dt><dd id="transfer-peers"></dd></div>
+                <div><dt><span class="key key-peers"></span><span id="peer-legend-label">LAN peers</span></dt><dd id="transfer-peers"></dd></div>
               </dl>
+              <p id="demo-savings" class="demo-savings" hidden></p>
             </section>
 
             <section class="card detail-card" aria-labelledby="ring-title">

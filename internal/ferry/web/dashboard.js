@@ -9,6 +9,8 @@ const confirmPromotion = element("confirm-promotion");
 const cancelPromotion = element("cancel-promotion");
 let session;
 let status;
+let demoAvailable = false;
+let startingDemo = false;
 
 function formatBytes(bytes) {
   const units = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -34,10 +36,14 @@ function setConnection(state, label) {
 }
 
 function showRollout(connected) {
-  element("access").hidden = connected;
+  const demo = session?.mode === "demo";
+  element("access").hidden = connected || demoAvailable;
+  element("demo-landing").hidden = connected || !demoAvailable;
+  element("demo-context").hidden = !connected || !demo;
   for (const id of ["rollout", "disconnect", "navigation"]) {
     element(id).hidden = !connected;
   }
+  element("disconnect").textContent = demo ? "End demo" : "Disconnect";
 }
 
 async function request(path, token, method = "GET") {
@@ -59,12 +65,27 @@ async function request(path, token, method = "GET") {
   return response.json();
 }
 
+async function demoRequest(path = "", method = "GET") {
+  const response = await fetch(`/api/demo${path}`, {
+    method, credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(12000),
+  });
+  if (!response.ok) {
+    const detail = response.headers.get("Content-Type")?.startsWith("text/plain")
+      ? (await response.text()).trim() : "";
+    const error = new Error(detail || "The demo is temporarily unavailable. Try again shortly.");
+    error.status = response.status;
+    throw error;
+  }
+  if (response.status !== 204) return response.json();
+}
+
 function render(next) {
   status = next;
   const { release, phase, nodes, origin_bytes: originBytes, chunk_count: chunks } = status;
   const peerBytes = nodes.reduce((total, node) => total + node.peer_bytes, 0);
   const staged = nodes.filter((node) => node.state === "staged");
   const online = nodes.filter((node) => node.online).length;
+  const demo = session?.mode === "demo";
 
   element("artifact").textContent = release.name;
   element("phase").textContent = phase === "pilot" ? "Pilot ring" : "All rings";
@@ -77,15 +98,20 @@ function render(next) {
   element("staged").textContent = `${staged.length} / ${nodes.length}`;
   element("origin").textContent = formatBytes(originBytes);
   element("peers").textContent = formatBytes(peerBytes);
+  element("peer-card-label").textContent = demo ? "Loopback peers delivered" : "LAN peers delivered";
+  element("peer-legend-label").textContent = demo ? "Loopback peers" : "LAN peers";
 
   const total = originBytes + peerBytes;
   const share = total ? (peerBytes / total) * 100 : 0;
   const meter = element("transfer-bar");
   meter.hidden = !total;
   meter.value = share;
-  element("transfer-summary").textContent = total ? `${Math.round(share)}% of transferred bytes came from LAN peers.` : "Waiting for the first transfer.";
+  element("transfer-summary").textContent = total
+    ? `${Math.round(share)}% of transferred bytes came from ${demo ? "loopback" : "LAN"} peers.`
+    : "Waiting for the first transfer.";
   element("transfer-origin").textContent = formatBytes(originBytes);
   element("transfer-peers").textContent = formatBytes(peerBytes);
+  if (demo) renderDemoResult(staged.length);
 
   for (const ring of ["pilot", "stable"]) {
     const count = nodes.filter((node) => node.ring === ring).length;
@@ -96,6 +122,26 @@ function render(next) {
     element(`${ring}-count`).textContent = `${ready} / ${count} staged`;
   }
   renderFleet();
+}
+
+function renderDemoResult(staged) {
+  const complete = status.phase === "all" && staged === status.expected_agents;
+  const step = element("demo-step");
+  if (complete) {
+    step.textContent = `Complete · all ${staged} agents verified and staged the update.`;
+  } else if (status.phase === "all") {
+    step.textContent = "Stable agents are downloading and verifying their chunks.";
+  } else if (status.promotion.allowed) {
+    step.textContent = "Pilot verified. Release to the stable ring to continue.";
+  } else {
+    step.textContent = "The pilot is downloading and verifying the update.";
+  }
+  const baseline = status.expected_agents * status.release.size;
+  const avoided = baseline - status.origin_bytes;
+  const savings = avoided >= 0
+    ? `${formatBytes(avoided)} less (${Math.round(100 * avoided / baseline)}% reduction)`
+    : `${formatBytes(-avoided)} more`;
+  message("demo-savings", complete ? `Origin sent ${savings} versus ${formatBytes(baseline)} for direct downloads.` : "");
 }
 
 function renderPromotion() {
@@ -181,17 +227,27 @@ function refresh(current) {
 
 async function refreshStatus(current) {
   try {
-    const next = await request("status", current.token);
+    const next = current.mode === "demo" ? await demoRequest() : await request("status", current.token);
     if (current !== session) return false;
+    if (current.mode === "demo" && !next.active) {
+      resetSession();
+      message("feedback", "This demo has expired. Run a new demo to continue.");
+      return false;
+    }
     render(next);
     showRollout(true);
-    setConnection("connected", "Connected");
+    setConnection("connected", current.mode === "demo" ? "Demo connected" : "Connected");
     message("feedback");
     return true;
   } catch (error) {
     if (current === session) {
+      if (current.mode === "demo" && error.status === 410) {
+        resetSession();
+        message("feedback", error.message);
+        return false;
+      }
       setConnection(status ? "reconnecting" : "disconnected", status ? "Reconnecting" : "Disconnected");
-      message(status ? "feedback" : "login-feedback", error.message);
+      message(status || current.mode === "demo" ? "feedback" : "login-feedback", error.message);
     }
     return false;
   }
@@ -219,18 +275,36 @@ element("connect").addEventListener("submit", async (event) => {
   }
 });
 
-element("disconnect").addEventListener("click", () => {
+function resetSession() {
   clearInterval(session?.timer);
   session = undefined;
   status = undefined;
   search.value = "";
   ringFilter.value = "";
   element("nodes").replaceChildren();
+  if (promotionDialog.open) promotionDialog.close();
   message("feedback");
   message("promotion-feedback");
   showRollout(false);
   setConnection("disconnected", "Disconnected");
-  element("token").focus();
+  element(demoAvailable ? "start-demo" : "token").focus();
+}
+
+element("disconnect").addEventListener("click", async () => {
+  if (session?.mode !== "demo") {
+    resetSession();
+    return;
+  }
+  const button = element("disconnect");
+  button.disabled = true;
+  try {
+    await demoRequest("", "DELETE");
+    resetSession();
+  } catch (error) {
+    message("feedback", error.message);
+  } finally {
+    button.disabled = false;
+  }
 });
 
 promotionButton.addEventListener("click", () => {
@@ -249,17 +323,87 @@ confirmPromotion.addEventListener("click", async () => {
   cancelPromotion.disabled = true;
   message("promotion-feedback");
   try {
-    await request("promote", current.token, "POST");
+    if (current.mode === "demo") await demoRequest("/promote", "POST");
+    else await request("promote", current.token, "POST");
     promotionDialog.close();
     await current.pending;
     if (current === session) await refresh(current);
   } catch (error) {
-    if (current === session) message("promotion-feedback", error.message);
+    if (current === session && current.mode === "demo" && error.status === 410) {
+      resetSession();
+      message("feedback", error.message);
+    } else if (current === session) {
+      message("promotion-feedback", error.message);
+    }
   } finally {
     current.promoting = false;
     cancelPromotion.disabled = false;
     if (current === session) renderPromotion();
   }
+});
+
+function attachDemo(snapshot) {
+  const current = { mode: "demo" };
+  session = current;
+  render(snapshot);
+  showRollout(true);
+  setConnection("connected", "Demo connected");
+  current.timer = setInterval(() => refresh(current), 1500);
+  element("rollout-title").focus();
+}
+
+async function launchDemo() {
+  if (startingDemo) return;
+  startingDemo = true;
+  element("start-demo").disabled = true;
+  element("restart-demo").disabled = true;
+  message("feedback");
+  try {
+    if (session?.mode === "demo") {
+      await demoRequest("", "DELETE");
+      resetSession();
+    }
+    setConnection("disconnected", "Starting demo");
+    attachDemo(await demoRequest("", "POST"));
+  } catch (error) {
+    if (!session) setConnection("disconnected", "Disconnected");
+    message("feedback", error.message);
+  } finally {
+    startingDemo = false;
+    element("start-demo").disabled = false;
+    element("restart-demo").disabled = false;
+  }
+}
+
+async function loadDemoEntry() {
+  try {
+    const snapshot = await demoRequest();
+    demoAvailable = true;
+    element("back-to-demo").hidden = false;
+    if (session) return;
+    if (snapshot.active) attachDemo(snapshot);
+    else showRollout(false);
+  } catch (error) {
+    if (error.status !== 410 || session) return;
+    demoAvailable = true;
+    element("back-to-demo").hidden = false;
+    resetSession();
+    message("feedback", error.message);
+  }
+}
+
+element("start-demo").addEventListener("click", launchDemo);
+element("restart-demo").addEventListener("click", launchDemo);
+element("operator-entry").addEventListener("click", () => {
+  message("feedback");
+  element("demo-landing").hidden = true;
+  element("access").hidden = false;
+  element("token").focus();
+});
+element("back-to-demo").addEventListener("click", () => {
+  message("login-feedback");
+  showRollout(false);
+  element("start-demo").focus();
 });
 
 function markNavigation() {
@@ -274,3 +418,4 @@ search.addEventListener("input", renderFleet);
 ringFilter.addEventListener("change", renderFleet);
 window.addEventListener("hashchange", markNavigation);
 markNavigation();
+loadDemoEntry();
