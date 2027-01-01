@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"patchferry/internal/ferry"
+	"wavedepot/internal/ferry"
 )
 
 func main() {
@@ -33,8 +33,8 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Println("PatchFerry commands: publish, serve, agent, status, promote")
-		fmt.Println("Run patchferry <command> -h for options.")
+		fmt.Println("WaveDepot commands: publish, serve, agent, status, promote")
+		fmt.Println("Run wavedepot <command> -h for options.")
 		return nil
 	}
 	switch args[0] {
@@ -105,7 +105,7 @@ func serve(ctx context.Context, args []string) error {
 		}
 	}
 	policy := ferry.SitePolicy{WaveSize: *siteWaveSize, OriginLimit: *siteOriginLimit}
-	coordinator, err := ferry.NewCoordinatorWithSitePolicy(*release, os.Getenv("PATCHFERRY_AGENT_TOKEN"), os.Getenv("PATCHFERRY_ADMIN_TOKEN"), *peerTTL, policy, requiredPilots...)
+	coordinator, err := ferry.NewCoordinatorWithSitePolicy(*release, ferry.ConfigEnv("AGENT_TOKEN"), ferry.ConfigEnv("ADMIN_TOKEN"), *peerTTL, policy, requiredPilots...)
 	if err != nil {
 		return err
 	}
@@ -119,7 +119,7 @@ func serve(ctx context.Context, args []string) error {
 
 func agent(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("agent", flag.ContinueOnError)
-	config := ferry.AgentConfig{AgentToken: os.Getenv("PATCHFERRY_AGENT_TOKEN")}
+	config := ferry.AgentConfig{AgentToken: ferry.ConfigEnv("AGENT_TOKEN")}
 	flags.StringVar(&config.ID, "id", "", "unique agent ID")
 	flags.StringVar(&config.Site, "site", "local", "LAN group used for peer discovery")
 	flags.StringVar(&config.Ring, "ring", "stable", "pilot or stable deployment ring")
@@ -166,9 +166,9 @@ func admin(ctx context.Context, command string, args []string) error {
 	if err := parse(flags, args); err != nil {
 		return err
 	}
-	token := os.Getenv("PATCHFERRY_ADMIN_TOKEN")
+	token := ferry.ConfigEnv("ADMIN_TOKEN")
 	if token == "" {
-		return errors.New("PATCHFERRY_ADMIN_TOKEN is required")
+		return errors.New("WAVEDEPOT_ADMIN_TOKEN is required")
 	}
 	endpoint, err := ferry.CoordinatorURL(*address)
 	if err != nil {

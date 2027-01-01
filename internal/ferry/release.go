@@ -109,7 +109,7 @@ func Publish(source, releaseDir string, chunkSize int) (Manifest, error) {
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return Manifest{}, err
 	}
-	draft, err := os.MkdirTemp(parent, ".patchferry-release-")
+	draft, err := os.MkdirTemp(parent, ".wavedepot-release-")
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -176,7 +176,7 @@ func loadManifest(releaseDir string) (Manifest, error) {
 }
 
 func writeAtomic(path string, write func(*os.File) error) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".patchferry-part-")
+	file, err := os.CreateTemp(filepath.Dir(path), ".wavedepot-part-")
 	if err != nil {
 		return err
 	}
