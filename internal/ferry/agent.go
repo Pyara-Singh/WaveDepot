@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -57,6 +58,7 @@ type Agent struct {
 }
 
 var errAssignmentChanged = errors.New("rollout assignment changed during assembly")
+var errSiteOriginBusy = errors.New("site origin download limit reached")
 
 func NewAgent(config AgentConfig) (*Agent, error) {
 	if !portableName.MatchString(config.ID) || !portableName.MatchString(config.Site) ||
@@ -209,7 +211,11 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 		return 0, nil
 	}
 	a.report.State = "downloading"
-	return 0, a.download(ctx, active, pending, assignment.Peers)
+	err = a.download(ctx, active, pending, assignment.Peers)
+	if errors.Is(err, errSiteOriginBusy) {
+		return time.Second + rand.N(250*time.Millisecond), nil
+	}
+	return 0, err
 }
 
 func (a *Agent) stageWithHeartbeats(ctx context.Context, releaseID string, assemble func(context.Context) error) error {
@@ -290,7 +296,7 @@ func (a *Agent) activate(manifest Manifest) error {
 	a.mu.Unlock()
 	a.report.ReleaseID, a.report.State = manifest.ID, "downloading"
 	a.report.OriginBytes, a.report.PeerBytes, a.report.PeerFailures = 0, 0, 0
-	if stagedFileMatches(release) {
+	if !slices.Contains(release.ready, false) && stagedFileMatches(release) {
 		a.report.State = "staged"
 	}
 	return nil
@@ -315,7 +321,9 @@ func (a *Agent) download(ctx context.Context, release *localRelease, pending []i
 		result := <-results
 		a.report.PeerFailures += result.failures
 		if result.err != nil {
-			failure = result.err
+			if failure == nil || !errors.Is(result.err, errSiteOriginBusy) {
+				failure = result.err
+			}
 			continue
 		}
 		a.mu.Lock()
@@ -382,6 +390,9 @@ func (a *Agent) fetch(ctx context.Context, client *http.Client, address string, 
 		return nil, err
 	}
 	defer res.Body.Close()
+	if origin && res.StatusCode == http.StatusTooManyRequests {
+		return nil, errSiteOriginBusy
+	}
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("chunk %d returned %s", index, res.Status)
 	}

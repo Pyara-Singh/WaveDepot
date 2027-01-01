@@ -2,6 +2,7 @@ package ferry
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -135,4 +136,66 @@ func TestHealthRequiresReadableOriginAndExpectedFleet(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectHealth(http.StatusServiceUnavailable)
+}
+
+func TestOriginCapIsIndependentPerSiteAndReleasesOnDisconnect(t *testing.T) {
+	coord := testCoordinator(t)
+	coord.policy.OriginLimit = 1
+	for _, site := range []string{"east", "west"} {
+		coord.sites[site] = &siteRollout{}
+		coord.nodes[site] = session{report: Report{Site: site, Ring: "pilot"}, seen: time.Now()}
+	}
+	handler := coord.Handler()
+	request := func(ctx context.Context, site string) *http.Request {
+		req := httptest.NewRequest(http.MethodGet, "/api/origin/"+coord.manifest.ID+"/0", nil).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer agent-token")
+		req.Header.Set("X-PatchFerry-Agent", site)
+		return req
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	blocking := &blockedResponse{httptest.NewRecorder(), ctx, make(chan struct{})}
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		handler.ServeHTTP(blocking, request(ctx, "east"))
+	}()
+	select {
+	case <-blocking.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("east origin download did not start")
+	}
+	check := func(site string, code int) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request(context.Background(), site))
+		if response.Code != code {
+			t.Fatalf("%s got HTTP %d, want %d: %s", site, response.Code, code, response.Body)
+		}
+		return response
+	}
+	rejected := check("east", http.StatusTooManyRequests)
+	if rejected.Header().Get("Retry-After") != "1" {
+		t.Fatal("origin cap response did not signal retry")
+	}
+	check("west", http.StatusOK)
+	cancel()
+	select {
+	case <-returned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin request did not release its slot after cancellation")
+	}
+	check("east", http.StatusOK)
+}
+
+type blockedResponse struct {
+	*httptest.ResponseRecorder
+	ctx     context.Context
+	started chan struct{}
+}
+
+func (w *blockedResponse) Write(_ []byte) (int, error) {
+	close(w.started)
+	<-w.ctx.Done()
+	return 0, w.ctx.Err()
 }

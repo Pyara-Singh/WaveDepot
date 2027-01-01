@@ -227,7 +227,8 @@ func checkArtifact(t *testing.T, agentDir string, manifest ferry.Manifest, origi
 	}
 }
 
-func TestCLIEndToEnd(t *testing.T) {
+func buildCLI(t *testing.T) string {
+	t.Helper()
 	exe := filepath.Join(t.TempDir(), "patchferry")
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
@@ -235,6 +236,11 @@ func TestCLIEndToEnd(t *testing.T) {
 	if output, err := exec.Command("go", "build", "-o", exe, "../cmd/patchferry").CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v\n%s", err, output)
 	}
+	return exe
+}
+
+func TestCLIEndToEnd(t *testing.T) {
+	exe := buildCLI(t)
 	artifact := make([]byte, 12<<20+123)
 	_, _ = rand.New(rand.NewSource(19)).Read(artifact)
 	agents := 5
