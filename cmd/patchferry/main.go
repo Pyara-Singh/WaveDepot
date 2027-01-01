@@ -78,6 +78,8 @@ func serve(ctx context.Context, args []string) error {
 	key := flags.String("tls-key", "", "coordinator TLS private key (PEM)")
 	peerTTL := flags.Duration("peer-ttl", 30*time.Second, "time before an agent is considered offline")
 	pilotAgents := flags.String("pilot-agents", "", "comma-separated pilot IDs required for promotion")
+	siteWaveSize := flags.Int("site-wave-size", 0, "agents per site wave after its seed stages; 0 disables waves")
+	siteOriginLimit := flags.Int("site-origin-limit", 0, "simultaneous origin chunk downloads per site; 0 disables the cap")
 	if err := parse(flags, args); err != nil {
 		return err
 	}
@@ -102,7 +104,8 @@ func serve(ctx context.Context, args []string) error {
 			requiredPilots[index] = strings.TrimSpace(requiredPilots[index])
 		}
 	}
-	coordinator, err := ferry.NewCoordinator(*release, os.Getenv("PATCHFERRY_AGENT_TOKEN"), os.Getenv("PATCHFERRY_ADMIN_TOKEN"), *peerTTL, requiredPilots...)
+	policy := ferry.SitePolicy{WaveSize: *siteWaveSize, OriginLimit: *siteOriginLimit}
+	coordinator, err := ferry.NewCoordinatorWithSitePolicy(*release, os.Getenv("PATCHFERRY_AGENT_TOKEN"), os.Getenv("PATCHFERRY_ADMIN_TOKEN"), *peerTTL, policy, requiredPilots...)
 	if err != nil {
 		return err
 	}

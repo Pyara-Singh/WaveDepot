@@ -47,6 +47,20 @@ Stop the processes with Ctrl+C. Start the coordinator with the same release dire
 - Keep peer port 8090 reachable within the site. The coordinator uses the source IP it sees during check-in and the reported listen port. For peer discovery, agents must reach the coordinator directly with addresses other machines at the site can route to. The LAN data plane serves distributable artifacts over HTTP. The coordinator sends the trusted SHA-256 manifest over HTTPS, and receiving agents verify every chunk.
 - Allow disk space for both the verified chunk cache and the staged artifact, roughly twice the update size per agent. Keep the cache available while other agents need the update.
 
+### Site-aware rollouts
+
+Enable waves and limit simultaneous origin downloads with:
+
+```powershell
+.\bin\patchferry.exe serve -release releases/demo -site-wave-size 2 -site-origin-limit 1
+```
+
+After pilot promotion, each site reuses a staged pilot when available or elects one agent to seed the release. Only the seed starts in a cold site. Once it stages the file, that site admits up to two stable agents at a time. The next wave waits until the current wave's online agents stage. Sites progress independently.
+
+When a seed's heartbeat expires, the site chooses an online replacement, preferring a staged copy and then the most verified chunks. It holds new waves while the replacement warms up. An incomplete offline agent frees its wave slot and can resume from its cache when readmitted.
+
+The origin cap counts concurrent chunk responses per site, including pilot traffic and origin fallback. It limits simultaneous transfers and does not set a bytes-per-second rate. Agents back off and retry when the origin is at capacity. The dashboard and `patchferry status` show the seed, wave, queue, and origin use. Each flag defaults to zero, which disables that policy. Site and ring stay fixed for an agent ID while registered under these policies. Seed and wave assignments are rebuilt from check-ins after coordinator restart.
+
 ## Transfer and recovery
 
 1. Publishing snapshots the payload and calculates each chunk's SHA-256 digest and the full artifact digest.
@@ -62,6 +76,7 @@ The fleet shares one enrollment token in this version. Peer endpoints are intend
 
 ```powershell
 go test -count=1 -v ./...
+go test -run TestSiteRolloutSlowLink -count=1 -v ./e2e
 $env:PATCHFERRY_BENCH_AGENTS = '50'
 go test -run TestCLIEndToEnd -count=1 -v ./e2e
 Remove-Item Env:PATCHFERRY_BENCH_AGENTS

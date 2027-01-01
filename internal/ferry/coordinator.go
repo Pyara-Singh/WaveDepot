@@ -77,6 +77,7 @@ type Status struct {
 	OriginBytes    int64              `json:"origin_bytes"`
 	OriginRequests int64              `json:"origin_requests"`
 	Nodes          []NodeStatus       `json:"nodes"`
+	Sites          []SiteStatus       `json:"sites,omitempty"`
 }
 
 type PromotionReadiness struct {
@@ -89,6 +90,7 @@ type session struct {
 	report  Report
 	address string
 	seen    time.Time
+	wave    int
 }
 
 type Coordinator struct {
@@ -103,11 +105,20 @@ type Coordinator struct {
 	nodes          map[string]session
 	originBytes    atomic.Int64
 	originRequests atomic.Int64
+	policy         SitePolicy
+	sites          map[string]*siteRollout
 }
 
 func NewCoordinator(dir, agentToken, adminToken string, peerTTL time.Duration, requiredPilots ...string) (*Coordinator, error) {
+	return NewCoordinatorWithSitePolicy(dir, agentToken, adminToken, peerTTL, SitePolicy{}, requiredPilots...)
+}
+
+func NewCoordinatorWithSitePolicy(dir, agentToken, adminToken string, peerTTL time.Duration, policy SitePolicy, requiredPilots ...string) (*Coordinator, error) {
 	if agentToken == "" || adminToken == "" || agentToken == adminToken || peerTTL <= 0 {
 		return nil, errors.New("distinct agent and admin tokens and a positive peer TTL are required")
+	}
+	if policy.WaveSize < 0 || policy.WaveSize > maxAgents || policy.OriginLimit < 0 || policy.OriginLimit > maxAgents {
+		return nil, fmt.Errorf("site wave size and origin limit must be between 0 and %d", maxAgents)
 	}
 	pilots := make(map[string]struct{}, len(requiredPilots))
 	for _, id := range requiredPilots {
@@ -143,6 +154,7 @@ func NewCoordinator(dir, agentToken, adminToken string, peerTTL time.Duration, r
 	return &Coordinator{
 		manifest: manifest, releaseDir: dir, agentToken: agentToken, adminToken: adminToken,
 		peerTTL: peerTTL, requiredPilots: pilots, phase: phase, nodes: make(map[string]session),
+		policy: policy, sites: make(map[string]*siteRollout),
 	}, nil
 }
 
@@ -201,7 +213,7 @@ func (c *Coordinator) fleetReady(expected []string) bool {
 		if !exists || now.Sub(node.seen) > c.peerTTL || node.report.State == "retrying" {
 			return false
 		}
-		if c.eligible(node.report.Ring) {
+		if c.eligible(node) {
 			if node.report.ReleaseID != c.manifest.ID || node.report.State == "waiting" {
 				return false
 			}
@@ -239,10 +251,17 @@ func (c *Coordinator) heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	c.mu.Lock()
-	if _, exists := c.nodes[report.ID]; !exists && len(c.nodes) == maxAgents {
+	previous, exists := c.nodes[report.ID]
+	if exists && c.policy.enabled() && (previous.report.Site != report.Site || previous.report.Ring != report.Ring) {
+		c.mu.Unlock()
+		http.Error(w, "agent site and ring must stay fixed for this release", http.StatusConflict)
+		return
+	}
+	if !exists && len(c.nodes) == maxAgents {
 		for id, node := range c.nodes {
 			if now.Sub(node.seen) > c.peerTTL {
 				delete(c.nodes, id)
+				c.pruneSite(node.report.Site)
 			}
 		}
 		if len(c.nodes) == maxAgents {
@@ -253,9 +272,16 @@ func (c *Coordinator) heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	c.nodes[report.ID] = session{
 		report: report, address: net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(report.Port)), seen: now,
+		wave: previous.wave,
+	}
+	if c.policy.enabled() {
+		if c.sites[report.Site] == nil {
+			c.sites[report.Site] = &siteRollout{}
+		}
+		c.advanceSite(report.Site, now)
 	}
 	assignment := Assignment{}
-	if c.eligible(report.Ring) {
+	if c.eligible(c.nodes[report.ID]) {
 		assignment.ReleaseID = c.manifest.ID
 		if report.ReleaseID != c.manifest.ID {
 			assignment.Manifest = &c.manifest
@@ -290,15 +316,16 @@ func (c *Coordinator) validReport(report Report) bool {
 	return true
 }
 
-func (c *Coordinator) eligible(ring string) bool {
-	return ring == "pilot" || c.phase == "all"
+func (c *Coordinator) eligible(node session) bool {
+	return node.report.Ring == "pilot" || (c.phase == "all" &&
+		(c.policy.WaveSize == 0 || node.wave != 0 || c.staged(node)))
 }
 
 func (c *Coordinator) peersFor(report Report, now time.Time) []Peer {
 	candidates := make([]session, 0, len(c.nodes))
 	for id, node := range c.nodes {
 		if id != report.ID && node.report.Site == report.Site && node.report.ReleaseID == c.manifest.ID &&
-			len(node.report.Ready) > 0 && c.eligible(node.report.Ring) && now.Sub(node.seen) <= c.peerTTL {
+			len(node.report.Ready) > 0 && c.eligible(node) && now.Sub(node.seen) <= c.peerTTL {
 			candidates = append(candidates, node)
 		}
 	}
@@ -325,11 +352,37 @@ func (c *Coordinator) origin(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	node, registered := c.nodes[r.Header.Get("X-PatchFerry-Agent")]
-	allowed := registered && c.eligible(node.report.Ring) && time.Since(node.seen) <= c.peerTTL
+	allowed := registered && c.eligible(node) && time.Since(node.seen) <= c.peerTTL
+	site := c.sites[node.report.Site]
+	limited := false
+	if allowed && site != nil && r.Method == http.MethodGet {
+		limited = c.policy.OriginLimit > 0 && site.inFlight >= c.policy.OriginLimit
+		if limited {
+			site.throttled++
+		} else {
+			site.inFlight++
+			site.peak = max(site.peak, site.inFlight)
+		}
+	}
 	c.mu.Unlock()
 	if !allowed {
 		http.Error(w, "agent is outside the current rollout", http.StatusForbidden)
 		return
+	}
+	if limited {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "site origin download limit reached", http.StatusTooManyRequests)
+		return
+	}
+	var written int64
+	if site != nil && r.Method == http.MethodGet {
+		defer func() {
+			c.mu.Lock()
+			site.inFlight--
+			site.bytes += written
+			c.pruneSite(node.report.Site)
+			c.mu.Unlock()
+		}()
 	}
 	file, err := os.Open(filepath.Join(c.releaseDir, "payload"))
 	if err != nil {
@@ -340,8 +393,11 @@ func (c *Coordinator) origin(w http.ResponseWriter, r *http.Request) {
 	length := c.manifest.chunkLength(index)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	if r.Method == http.MethodHead {
+		return
+	}
 	c.originRequests.Add(1)
-	written, _ := io.Copy(w, io.NewSectionReader(file, int64(index)*int64(c.manifest.ChunkSize), length))
+	written, _ = io.Copy(w, io.NewSectionReader(file, int64(index)*int64(c.manifest.ChunkSize), length))
 	c.originBytes.Add(written)
 }
 
@@ -367,6 +423,10 @@ func (c *Coordinator) promote(w http.ResponseWriter, _ *http.Request) {
 			return
 		}
 		c.phase = "all"
+		now := time.Now()
+		for name := range c.sites {
+			c.advanceSite(name, now)
+		}
 	}
 	writeJSON(w, map[string]string{"phase": c.phase})
 }
@@ -403,13 +463,14 @@ func (c *Coordinator) status(w http.ResponseWriter, _ *http.Request) {
 		Release: release, Phase: c.phase, OriginBytes: c.originBytes.Load(), OriginRequests: c.originRequests.Load(),
 		ChunkCount: len(c.manifest.Chunks), Promotion: c.promotionReadiness(now), Nodes: make([]NodeStatus, 0, len(c.nodes)),
 	}
+	result.Sites = c.siteStatuses(now)
 	for _, node := range c.nodes {
 		report := node.report
 		status := NodeStatus{
 			ID: report.ID, Site: report.Site, Ring: report.Ring, State: "waiting", LastSeen: node.seen,
 			Online: now.Sub(node.seen) <= c.peerTTL,
 		}
-		if report.ReleaseID == c.manifest.ID && c.eligible(report.Ring) {
+		if report.ReleaseID == c.manifest.ID && c.eligible(node) {
 			status.Ready, status.State = len(report.Ready), report.State
 			status.PeerBytes, status.OriginBytes, status.PeerFailures = report.PeerBytes, report.OriginBytes, report.PeerFailures
 		}

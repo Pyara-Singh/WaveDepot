@@ -246,6 +246,7 @@ dialog p.feedback { color: #8c2a21; }
 .ring-heading label { font-weight: 650; }
 
 .fleet { scroll-margin-top: .75rem; }
+.site-rollout { margin-bottom: .9rem; }
 .fleet-header, .fleet-controls { display: flex; align-items: center; gap: .55rem; }
 .fleet-header { justify-content: space-between; gap: .85rem; padding: .95rem 1.1rem; }
 .fleet-header p { margin-top: .2rem; color: var(--muted); font-size: .81rem; }

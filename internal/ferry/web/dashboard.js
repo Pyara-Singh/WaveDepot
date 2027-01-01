@@ -67,7 +67,11 @@ function render(next) {
   const online = nodes.filter((node) => node.online).length;
 
   element("artifact").textContent = release.name;
-  element("phase").textContent = phase === "pilot" ? "Pilot ring" : "All rings";
+  const wavesEnabled = next.sites?.some((site) => site.wave_size > 0);
+  element("phase").textContent = phase === "pilot" ? "Pilot ring" : wavesEnabled ? "Stable rollout" : "All rings";
+  element("promotion-description").textContent = wavesEnabled
+    ? "After you confirm, each site will stage a seed before releasing its stable agents in waves."
+    : "Stable agents can begin downloading this update as soon as you confirm.";
   element("release-size").textContent = formatBytes(release.size);
   element("release-chunks").textContent = `${chunks} ${chunks === 1 ? "chunk" : "chunks"}`;
   element("release-id").textContent = release.id.slice(0, 12);
@@ -95,7 +99,26 @@ function render(next) {
     progress.value = ready;
     element(`${ring}-count`).textContent = `${ready} / ${count} staged`;
   }
+  renderSites(next.sites ?? []);
   renderFleet();
+}
+
+function renderSites(sites) {
+  element("site-rollout").hidden = sites.length === 0;
+  const rows = sites.map((site) => {
+    const row = document.createElement("tr");
+    const seedState = site.seed_ready ? "ready" : site.seed_online ? "warming" : "offline";
+    const seed = site.seed ? `${site.seed} (${seedState})` : "—";
+    const streams = site.origin_limit ? `${site.origin_in_flight} / ${site.origin_limit}` : site.origin_in_flight;
+    const values = [site.site, seed, site.wave || "—", site.queued, streams, formatBytes(site.origin_bytes)];
+    values.forEach((value, index) => {
+      const cell = row.insertCell();
+      cell.textContent = value;
+      if (index >= 3) cell.className = "numeric";
+    });
+    return row;
+  });
+  element("site-rows").replaceChildren(...rows);
 }
 
 function renderPromotion() {
