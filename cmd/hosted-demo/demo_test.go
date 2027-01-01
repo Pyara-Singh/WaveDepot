@@ -375,4 +375,28 @@ func TestDemoExpiryCleanupAndFailures(t *testing.T) {
 		}
 		fixture.check(t, browser, "POST", "/api/demo", "", 200)
 	})
+
+	t.Run("corrupt visitor origin fails only its own run", func(t *testing.T) {
+		fixture := newDemoFixture(t, demoDefaults)
+		browser, other := fixture.client(t), fixture.client(t)
+		fixture.check(t, browser, "POST", "/api/demo", "", 200)
+		fixture.check(t, other, "POST", "/api/demo", "", 200)
+		run := fixture.run(browser)
+		payload := filepath.Join(run.fleet.root, "release", "payload")
+		if err := os.WriteFile(payload, make([]byte, len(fixture.artifact)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(time.Second)
+		if err := os.Chtimes(payload, future, future); err != nil {
+			t.Fatal(err)
+		}
+		fixture.check(t, browser, "GET", "/api/demo", "", 410)
+		if _, err := os.Stat(run.fleet.root); !os.IsNotExist(err) {
+			t.Fatalf("corrupt visitor fleet files were retained: %v", err)
+		}
+		if fixture.state(t, browser).Active || !fixture.state(t, other).Active {
+			t.Fatal("origin failure affected the wrong visitor session")
+		}
+		fixture.check(t, browser, "POST", "/api/demo", "", 200)
+	})
 }

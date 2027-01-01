@@ -87,6 +87,7 @@ Remove-Item Env:WAVEDEPOT_BENCH_AGENTS
 
 | Scenario | Direct origin traffic | WaveDepot origin traffic | Reduction |
 | --- | ---: | ---: | ---: |
+| Two-site demo build, 6 loopback agents and an 8 MiB artifact | 48 MiB | 16 MiB | 67% |
 | Local loopback benchmark, 50 agents and a 12,583,035-byte artifact | 629,151,750 bytes | 12,583,035 bytes | 98% |
 
 Both totals include the pilot's origin transfer. These runs quantify origin offload on loopback. Completion time depends on link capacity, storage, cache warmup, and load.
@@ -109,5 +110,7 @@ To run the hosted version locally, set `WAVEDEPOT_BIND_HOST=127.0.0.1` and suppl
 Each coordinator serves one release. Pilot membership, promotion, and verified files persist on disk. Fleet check-ins, site-wave assignments, and transfer counters are rebuilt or reset after restart. If you intentionally remove a required pilot before promotion, publish a fresh release snapshot to establish a new roster.
 
 The coordinator verifies the origin digest, and agents recheck staged artifacts before reporting readiness. File replacement or metadata changes trigger revalidation at the next check, and unchanged file metadata can reuse a digest result for up to 30 seconds. The installer is responsible for activation, rollback, and any platform-specific signature checks. Physical LAN deployment remains unverified.
+
+The hosted service health check uses its dedicated operator fleet. Visitor status checks the individual run's origin and tracks whether each rollout phase finishes within its time limit. Visitor failures can be retried independently.
 
 The dashboard layout draws on the [Tabler Vertical Dashboard demo](https://preview.tabler.io/layout-vertical.html).
