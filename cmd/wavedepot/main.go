@@ -78,6 +78,7 @@ func serve(ctx context.Context, args []string) error {
 	key := flags.String("tls-key", "", "coordinator TLS private key (PEM)")
 	peerTTL := flags.Duration("peer-ttl", 30*time.Second, "time before an agent is considered offline")
 	pilotAgents := flags.String("pilot-agents", "", "comma-separated pilot IDs required for promotion")
+	enrollment := flags.String("enrollment", "", "JSON file of device IDs, sites, rings, and individual tokens")
 	siteWaveSize := flags.Int("site-wave-size", 0, "agents per site wave after its seed stages; 0 disables waves")
 	siteOriginLimit := flags.Int("site-origin-limit", 0, "simultaneous origin chunk downloads per site; 0 disables the cap")
 	if err := parse(flags, args); err != nil {
@@ -85,6 +86,9 @@ func serve(ctx context.Context, args []string) error {
 	}
 	if *release == "" {
 		return errors.New("-release is required")
+	}
+	if *enrollment == "" {
+		return errors.New("-enrollment is required")
 	}
 	if (*cert == "") != (*key == "") {
 		return errors.New("-tls-cert and -tls-key must be supplied together")
@@ -105,7 +109,11 @@ func serve(ctx context.Context, args []string) error {
 		}
 	}
 	policy := ferry.SitePolicy{WaveSize: *siteWaveSize, OriginLimit: *siteOriginLimit}
-	coordinator, err := ferry.NewCoordinatorWithSitePolicy(*release, ferry.ConfigEnv("AGENT_TOKEN"), ferry.ConfigEnv("ADMIN_TOKEN"), *peerTTL, policy, requiredPilots...)
+	devices, err := ferry.LoadDevices(*enrollment)
+	if err != nil {
+		return err
+	}
+	coordinator, err := ferry.NewCoordinator(*release, devices, ferry.ConfigEnv("ADMIN_TOKEN"), *peerTTL, policy, requiredPilots...)
 	if err != nil {
 		return err
 	}

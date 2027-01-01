@@ -94,41 +94,32 @@ type session struct {
 }
 
 type Coordinator struct {
-	manifest       Manifest
-	releaseDir     string
-	agentToken     string
-	adminToken     string
-	peerTTL        time.Duration
-	requiredPilots map[string]struct{}
-	mu             sync.Mutex
-	phase          string
-	nodes          map[string]session
-	originBytes    atomic.Int64
-	originRequests atomic.Int64
-	policy         SitePolicy
-	sites          map[string]*siteRollout
+	manifest        Manifest
+	releaseDir      string
+	devices         map[string]Device
+	adminToken      string
+	peerTTL         time.Duration
+	requiredPilots  map[string]struct{}
+	mu              sync.Mutex
+	phase           string
+	nodes           map[string]session
+	originBytes     atomic.Int64
+	originRequests  atomic.Int64
+	originIntegrity fileIntegrity
+	policy          SitePolicy
+	sites           map[string]*siteRollout
 }
 
-func NewCoordinator(dir, agentToken, adminToken string, peerTTL time.Duration, requiredPilots ...string) (*Coordinator, error) {
-	return NewCoordinatorWithSitePolicy(dir, agentToken, adminToken, peerTTL, SitePolicy{}, requiredPilots...)
-}
-
-func NewCoordinatorWithSitePolicy(dir, agentToken, adminToken string, peerTTL time.Duration, policy SitePolicy, requiredPilots ...string) (*Coordinator, error) {
-	if agentToken == "" || adminToken == "" || agentToken == adminToken || peerTTL <= 0 {
-		return nil, errors.New("distinct agent and admin tokens and a positive peer TTL are required")
+func NewCoordinator(dir string, devices []Device, adminToken string, peerTTL time.Duration, policy SitePolicy, requiredPilots ...string) (*Coordinator, error) {
+	if adminToken == "" || peerTTL <= 0 {
+		return nil, errors.New("an admin token and a positive peer TTL are required")
 	}
 	if policy.WaveSize < 0 || policy.WaveSize > maxAgents || policy.OriginLimit < 0 || policy.OriginLimit > maxAgents {
 		return nil, fmt.Errorf("site wave size and origin limit must be between 0 and %d", maxAgents)
 	}
-	pilots := make(map[string]struct{}, len(requiredPilots))
-	for _, id := range requiredPilots {
-		if !portableName.MatchString(id) {
-			return nil, fmt.Errorf("invalid required pilot agent ID %q", id)
-		}
-		pilots[id] = struct{}{}
-	}
-	if len(pilots) > maxAgents {
-		return nil, errors.New("required pilot agents exceed fleet capacity")
+	enrolled, err := enrollment(devices, adminToken)
+	if err != nil {
+		return nil, err
 	}
 	manifest, err := loadManifest(dir)
 	if err != nil {
@@ -151,8 +142,12 @@ func NewCoordinatorWithSitePolicy(dir, agentToken, adminToken string, peerTTL ti
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, err
 	}
+	pilots, err := persistPilots(dir, manifest.ID, enrolled, requiredPilots)
+	if err != nil {
+		return nil, err
+	}
 	return &Coordinator{
-		manifest: manifest, releaseDir: dir, agentToken: agentToken, adminToken: adminToken,
+		manifest: manifest, releaseDir: dir, devices: enrolled, adminToken: adminToken,
 		peerTTL: peerTTL, requiredPilots: pilots, phase: phase, nodes: make(map[string]session),
 		policy: policy, sites: make(map[string]*siteRollout),
 	}, nil
@@ -160,8 +155,8 @@ func NewCoordinatorWithSitePolicy(dir, agentToken, adminToken string, peerTTL ti
 
 func (c *Coordinator) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/heartbeat", auth(c.agentToken, c.heartbeat))
-	mux.HandleFunc("GET /api/origin/{release}/{index}", auth(c.agentToken, c.origin))
+	mux.HandleFunc("POST /api/heartbeat", c.heartbeat)
+	mux.HandleFunc("GET /api/origin/{release}/{index}", c.origin)
 	mux.HandleFunc("GET /api/status", auth(c.adminToken, c.status))
 	mux.HandleFunc("POST /api/promote", auth(c.adminToken, c.promote))
 	mux.HandleFunc("GET /healthz", c.HealthHandler())
@@ -177,31 +172,15 @@ func (c *Coordinator) Handler() http.Handler {
 
 // HealthHandler checks the origin and, when specified, the fleet this instance manages.
 func (c *Coordinator) HealthHandler(expectedAgents ...string) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		if !c.originReady() || !c.fleetReady(expectedAgents) {
+		if !c.originIntegrity.matches(r.Context(), filepath.Join(c.releaseDir, "payload"), c.manifest) || !c.fleetReady(expectedAgents) {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
 			return
 		}
 		_, _ = io.WriteString(w, "ok\n")
 	}
-}
-
-func (c *Coordinator) originReady() bool {
-	path := filepath.Join(c.releaseDir, "payload")
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() != c.manifest.Size {
-		return false
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	var sample [1]byte
-	_, err = file.ReadAt(sample[:], c.manifest.Size-1)
-	return err == nil
 }
 
 func (c *Coordinator) fleetReady(expected []string) bool {
@@ -239,6 +218,14 @@ func (c *Coordinator) heartbeat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid agent report", http.StatusBadRequest)
 		return
 	}
+	device, authorized := c.authenticateDevice(w, r, report.ID)
+	if !authorized {
+		return
+	}
+	if report.Site != device.Site || report.Ring != device.Ring {
+		http.Error(w, "agent site or ring does not match its enrollment", http.StatusForbidden)
+		return
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		http.Error(w, "agent address unavailable", http.StatusBadRequest)
@@ -251,25 +238,7 @@ func (c *Coordinator) heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	c.mu.Lock()
-	previous, exists := c.nodes[report.ID]
-	if exists && c.policy.enabled() && (previous.report.Site != report.Site || previous.report.Ring != report.Ring) {
-		c.mu.Unlock()
-		http.Error(w, "agent site and ring must stay fixed for this release", http.StatusConflict)
-		return
-	}
-	if !exists && len(c.nodes) == maxAgents {
-		for id, node := range c.nodes {
-			if now.Sub(node.seen) > c.peerTTL {
-				delete(c.nodes, id)
-				c.pruneSite(node.report.Site)
-			}
-		}
-		if len(c.nodes) == maxAgents {
-			c.mu.Unlock()
-			http.Error(w, "fleet is full", http.StatusServiceUnavailable)
-			return
-		}
-	}
+	previous := c.nodes[report.ID]
 	c.nodes[report.ID] = session{
 		report: report, address: net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(report.Port)), seen: now,
 		wave: previous.wave,
@@ -313,6 +282,10 @@ func (c *Coordinator) validReport(report Report) bool {
 		}
 		last = index
 	}
+	if report.State == "staged" && (report.ReleaseID == "" ||
+		(report.ReleaseID == c.manifest.ID && len(report.Ready) != len(c.manifest.Chunks))) {
+		return false
+	}
 	return true
 }
 
@@ -345,16 +318,19 @@ func (c *Coordinator) peersFor(report Report, now time.Time) []Peer {
 }
 
 func (c *Coordinator) origin(w http.ResponseWriter, r *http.Request) {
+	agentID := r.Header.Get(originAgentHeader)
+	if agentID == "" {
+		agentID = r.Header.Get(legacyOriginAgentHeader)
+	}
+	if _, authorized := c.authenticateDevice(w, r, agentID); !authorized {
+		return
+	}
 	index, err := strconv.Atoi(r.PathValue("index"))
 	if err != nil || index < 0 || index >= len(c.manifest.Chunks) || r.PathValue("release") != c.manifest.ID {
 		http.NotFound(w, r)
 		return
 	}
 	c.mu.Lock()
-	agentID := r.Header.Get(originAgentHeader)
-	if agentID == "" {
-		agentID = r.Header.Get(legacyOriginAgentHeader)
-	}
 	node, registered := c.nodes[agentID]
 	allowed := registered && c.eligible(node) && time.Since(node.seen) <= c.peerTTL
 	site := c.sites[node.report.Site]
@@ -437,20 +413,10 @@ func (c *Coordinator) promote(w http.ResponseWriter, _ *http.Request) {
 
 // The caller holds c.mu so the status and the promotion decision use one fleet view.
 func (c *Coordinator) promotionReadiness(now time.Time) PromotionReadiness {
-	pilots := make(map[string]struct{}, len(c.requiredPilots))
+	readiness := PromotionReadiness{Pilots: len(c.requiredPilots)}
 	for id := range c.requiredPilots {
-		pilots[id] = struct{}{}
-	}
-	for id, node := range c.nodes {
-		if node.report.Ring == "pilot" {
-			pilots[id] = struct{}{}
-		}
-	}
-	readiness := PromotionReadiness{Pilots: len(pilots)}
-	for id := range pilots {
 		node := c.nodes[id]
-		if node.report.Ring == "pilot" && node.report.State == "staged" &&
-			node.report.ReleaseID == c.manifest.ID && now.Sub(node.seen) <= c.peerTTL {
+		if node.report.Ring == "pilot" && c.staged(node) && c.online(node, now) {
 			readiness.Staged++
 		}
 	}

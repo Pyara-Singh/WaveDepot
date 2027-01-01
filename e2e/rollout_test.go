@@ -31,9 +31,12 @@ import (
 
 const (
 	adminToken = "local-e2e-admin"
-	agentToken = "local-e2e-agent"
 	chunkSize  = 256 << 10
 )
+
+func testDevice(id, site, ring string) ferry.Device {
+	return ferry.Device{ID: id, Site: site, Ring: ring, Token: "local-e2e-fixture-token-for-agent-" + id}
+}
 
 type logs struct {
 	mu  sync.Mutex
@@ -58,10 +61,10 @@ type process struct {
 	output logs
 }
 
-func start(t *testing.T, exe string, args ...string) *process {
+func start(t *testing.T, exe, token string, args ...string) *process {
 	t.Helper()
 	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), "WAVEDEPOT_ADMIN_TOKEN="+adminToken, "WAVEDEPOT_AGENT_TOKEN="+agentToken)
+	cmd.Env = append(os.Environ(), "WAVEDEPOT_ADMIN_TOKEN="+adminToken, "WAVEDEPOT_AGENT_TOKEN="+token)
 	proc := &process{cmd: cmd, done: make(chan struct{})}
 	cmd.Stdout, cmd.Stderr = &proc.output, &proc.output
 	if err := cmd.Start(); err != nil {
@@ -98,23 +101,24 @@ func eventual(t *testing.T, description string, condition func() bool) {
 }
 
 type fleet struct {
-	t       *testing.T
-	exe     string
-	release string
-	server  *process
-	address string
-	client  *http.Client
+	t          *testing.T
+	exe        string
+	release    string
+	enrollment string
+	server     *process
+	address    string
+	client     *http.Client
 }
 
 func (f *fleet) serve(tlsFiles ...string) {
 	f.t.Helper()
-	args := []string{"serve", "-release", f.release, "-listen", "127.0.0.1:0", "-peer-ttl", "10s"}
+	args := []string{"serve", "-release", f.release, "-enrollment", f.enrollment, "-listen", "127.0.0.1:0", "-peer-ttl", "10s"}
 	scheme := "http://"
 	if len(tlsFiles) == 2 {
 		args = append(args, "-tls-cert", tlsFiles[0], "-tls-key", tlsFiles[1])
 		scheme = "https://"
 	}
-	f.server = start(f.t, f.exe, args...)
+	f.server = start(f.t, f.exe, "", args...)
 	eventual(f.t, "coordinator listener", func() bool {
 		_, address, found := strings.Cut(f.server.output.String(), "Listening on ")
 		if found {
@@ -133,7 +137,7 @@ func (f *fleet) launch(id, site, ring, path string, originOnly bool, extra ...st
 	if originOnly {
 		args = append(args, "-origin-only")
 	}
-	return start(f.t, f.exe, append(args, extra...)...)
+	return start(f.t, f.exe, testDevice(id, site, ring).Token, append(args, extra...)...)
 }
 
 func (f *fleet) request(method, endpoint, token string, body io.Reader) (*http.Response, error) {
@@ -195,7 +199,7 @@ func (f *fleet) promote() {
 	}
 }
 
-func makeFleet(t *testing.T, exe, root string, artifact []byte) (*fleet, ferry.Manifest) {
+func makeFleet(t *testing.T, exe, root string, artifact []byte, devices ...ferry.Device) (*fleet, ferry.Manifest) {
 	t.Helper()
 	source := filepath.Join(root, "update.bin")
 	if err := os.WriteFile(source, artifact, 0o600); err != nil {
@@ -214,7 +218,15 @@ func makeFleet(t *testing.T, exe, root string, artifact []byte) (*fleet, ferry.M
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	f := &fleet{t: t, exe: exe, release: releaseDir, client: &http.Client{Timeout: 2 * time.Second}}
+	enrollment := filepath.Join(root, "fleet.enrollment.json")
+	encoded, err := json.Marshal(devices)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(enrollment, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := &fleet{t: t, exe: exe, release: releaseDir, enrollment: enrollment, client: &http.Client{Timeout: 2 * time.Second}}
 	f.serve()
 	return f, manifest
 }
@@ -279,13 +291,18 @@ func benchmark(t *testing.T, exe string, artifact []byte, agents int, originOnly
 	}
 	t.Run(name, func(t *testing.T) {
 		root := t.TempDir()
-		f, manifest := makeFleet(t, exe, root, artifact)
+		pilot := testDevice("pilot", "lab", "pilot")
+		devices := []ferry.Device{pilot}
+		for i := 1; i < agents; i++ {
+			devices = append(devices, testDevice(fmt.Sprintf("lab-%d", i), "lab", "stable"))
+		}
+		f, manifest := makeFleet(t, exe, root, artifact, devices...)
 		if data := f.check("GET", "/", "", nil, http.StatusOK); !bytes.Contains(data, []byte("Rollout console")) {
 			t.Fatal("embedded dashboard did not load")
 		}
 		f.check("GET", "/dashboard.js", "", nil, http.StatusOK)
-		f.check("GET", "/api/status", agentToken, nil, http.StatusUnauthorized)
-		f.check("POST", "/api/promote", agentToken, nil, http.StatusUnauthorized)
+		f.check("GET", "/api/status", pilot.Token, nil, http.StatusUnauthorized)
+		f.check("POST", "/api/promote", pilot.Token, nil, http.StatusUnauthorized)
 		for i := 1; i < agents; i++ {
 			id := fmt.Sprintf("lab-%d", i)
 			f.launch(id, "lab", "stable", filepath.Join(root, id), originOnly)
@@ -325,7 +342,7 @@ func benchmark(t *testing.T, exe string, artifact []byte, agents int, originOnly
 
 func testTLS(t *testing.T, exe string, artifact []byte) {
 	root := t.TempDir()
-	f, manifest := makeFleet(t, exe, root, artifact)
+	f, manifest := makeFleet(t, exe, root, artifact, testDevice("tls-agent", "tls-site", "pilot"))
 	f.server.stop()
 
 	public, private, err := ed25519.GenerateKey(cryptoRand.Reader)
@@ -372,7 +389,11 @@ func testTLS(t *testing.T, exe string, artifact []byte) {
 
 func testFaults(t *testing.T, exe string, artifact []byte) {
 	root := t.TempDir()
-	f, manifest := makeFleet(t, exe, root, artifact)
+	f, manifest := makeFleet(t, exe, root, artifact,
+		testDevice("seed", "lab", "pilot"), testDevice("corruption-check", "lab", "stable"),
+		testDevice("different-site", "other-site", "stable"), testDevice("drop", "drop-site", "stable"),
+		testDevice("failover", "drop-site", "stable"), testDevice("stall", "resume-site", "stable"),
+		testDevice("resume", "resume-site", "stable"))
 	seedPath := filepath.Join(root, "seed")
 	seed := f.launch("seed", "lab", "pilot", seedPath, false)
 	f.wait("seed", "staged")
@@ -480,13 +501,13 @@ func faultyPeer(t *testing.T, f *fleet, manifest ferry.Manifest, data []byte, id
 	})
 	port := server.Listener.Addr().(*net.TCPAddr).Port
 	report := ferry.Report{
-		ID: id, Site: site, Ring: "pilot", Port: port, ReleaseID: manifest.ID, Ready: []int{0, 1},
+		ID: id, Site: site, Ring: "stable", Port: port, ReleaseID: manifest.ID, Ready: []int{0, 1},
 		State: "downloading",
 	}
 	encoded, err := json.Marshal(report)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.check("POST", "/api/heartbeat", agentToken, bytes.NewReader(encoded), http.StatusOK)
+	f.check("POST", "/api/heartbeat", testDevice(id, site, "stable").Token, bytes.NewReader(encoded), http.StatusOK)
 	return stalledPeer{server: server, flight: flight}
 }

@@ -23,12 +23,21 @@ func testCoordinator(t *testing.T, pilots ...string) *Coordinator {
 	if _, err := Publish(source, release, MinChunkSize); err != nil {
 		t.Fatal(err)
 	}
-	coord, err := NewCoordinator(release, "agent-token", "admin-token", time.Minute, pilots...)
+	if len(pilots) == 0 {
+		pilots = []string{"pilot"}
+	}
+	devices := []Device{{ID: "stable", Site: "test-site", Ring: "stable", Token: fixtureToken("stable")}}
+	for _, id := range pilots {
+		devices = append(devices, Device{ID: id, Site: "test-site", Ring: "pilot", Token: fixtureToken(id)})
+	}
+	coord, err := NewCoordinator(release, devices, "admin-token", time.Minute, SitePolicy{}, pilots...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return coord
 }
+
+func fixtureToken(id string) string { return "unit-test-device-credential-for-" + id }
 
 func coordinatorRequest(handler http.Handler, method, path, token string, body []byte) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, bytes.NewReader(body))
@@ -47,7 +56,7 @@ func reportTestAgent(t *testing.T, handler http.Handler, report Report) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := coordinatorRequest(handler, http.MethodPost, "/api/heartbeat", "agent-token", body)
+	res := coordinatorRequest(handler, http.MethodPost, "/api/heartbeat", fixtureToken(report.ID), body)
 	if res.Code != http.StatusOK {
 		t.Fatalf("heartbeat for %s: %d %s", report.ID, res.Code, res.Body.String())
 	}
@@ -97,6 +106,54 @@ func TestPromotionRequiresStagedOnlinePilots(t *testing.T) {
 	expectPromotion(http.StatusOK) // Retrying an already completed promotion is safe.
 }
 
+func TestEnrollmentAndPersistedPilotReadiness(t *testing.T) {
+	coord := testCoordinator(t, "pilot-1", "pilot-2")
+	handler := coord.Handler()
+	pilot := Report{ID: "pilot-1", Site: "test-site", Ring: "pilot", Port: 8090,
+		ReleaseID: coord.manifest.ID, State: "staged"}
+	checkReport := func(report Report, token string, want int) {
+		t.Helper()
+		body, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := coordinatorRequest(handler, http.MethodPost, "/api/heartbeat", token, body); res.Code != want {
+			t.Fatalf("heartbeat got %d, want %d", res.Code, want)
+		}
+	}
+	checkReport(pilot, fixtureToken(pilot.ID), http.StatusBadRequest)
+	pilot.Ready = []int{0}
+	checkReport(pilot, fixtureToken("stable"), http.StatusUnauthorized)
+	mismatched := pilot
+	mismatched.ID = "stable"
+	checkReport(mismatched, fixtureToken("stable"), http.StatusForbidden)
+	checkReport(pilot, fixtureToken(pilot.ID), http.StatusOK)
+
+	origin := httptest.NewRequest(http.MethodGet, "/api/origin/"+coord.manifest.ID+"/0", nil)
+	origin.Header.Set(originAgentHeader, pilot.ID)
+	origin.Header.Set("Authorization", "Bearer "+fixtureToken("stable"))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, origin)
+	if response.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong origin credential got %d", response.Code)
+	}
+
+	// Dropping an unfinished pilot from the current enrollment must not erase
+	// the release's original readiness requirement on restart.
+	restarted, err := NewCoordinator(coord.releaseDir, []Device{coord.devices[pilot.ID]}, "admin-token", time.Minute, SitePolicy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler = restarted.Handler()
+	checkReport(pilot, fixtureToken(pilot.ID), http.StatusOK)
+	if got := restarted.promotionReadiness(time.Now()); got != (PromotionReadiness{Pilots: 2, Staged: 1}) {
+		t.Fatalf("restart changed the pilot gate: %+v", got)
+	}
+	if res := coordinatorRequest(handler, http.MethodPost, "/api/promote", "admin-token", nil); res.Code != http.StatusConflict {
+		t.Fatalf("promotion got %d, want 409", res.Code)
+	}
+}
+
 func TestHealthRequiresReadableOriginAndExpectedFleet(t *testing.T) {
 	coord := testCoordinator(t)
 	handler := coord.Handler()
@@ -132,14 +189,18 @@ func TestHealthRequiresReadableOriginAndExpectedFleet(t *testing.T) {
 	reportTestAgent(t, handler, stable)
 	expectHealth(http.StatusOK)
 
-	if err := os.Remove(filepath.Join(coord.releaseDir, "payload")); err != nil {
+	payload := filepath.Join(coord.releaseDir, "payload")
+	if err := os.Remove(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(payload, make([]byte, coord.manifest.Size), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	expectHealth(http.StatusServiceUnavailable)
 }
 
 func TestOriginCapIsIndependentPerSiteAndReleasesOnDisconnect(t *testing.T) {
-	coord := testCoordinator(t)
+	coord := testCoordinator(t, "east", "west")
 	coord.policy.OriginLimit = 1
 	for _, site := range []string{"east", "west"} {
 		coord.sites[site] = &siteRollout{}
@@ -148,7 +209,7 @@ func TestOriginCapIsIndependentPerSiteAndReleasesOnDisconnect(t *testing.T) {
 	handler := coord.Handler()
 	request := func(ctx context.Context, site string) *http.Request {
 		req := httptest.NewRequest(http.MethodGet, "/api/origin/"+coord.manifest.ID+"/0", nil).WithContext(ctx)
-		req.Header.Set("Authorization", "Bearer agent-token")
+		req.Header.Set("Authorization", "Bearer "+fixtureToken(site))
 		req.Header.Set("X-WaveDepot-Agent", site)
 		return req
 	}

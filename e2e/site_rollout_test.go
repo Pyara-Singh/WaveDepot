@@ -32,7 +32,11 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	const ttl = 3 * time.Second
-	coord, err := ferry.NewCoordinatorWithSitePolicy(release, agentToken, adminToken, ttl, ferry.SitePolicy{
+	devices := []ferry.Device{testDevice("pilot", "headquarters", "pilot"), testDevice("hq-stable", "headquarters", "stable")}
+	for _, id := range []string{"branch-01", "branch-02", "branch-03", "branch-04"} {
+		devices = append(devices, testDevice(id, "branch", "stable"))
+	}
+	coord, err := ferry.NewCoordinator(release, devices, adminToken, ttl, ferry.SitePolicy{
 		WaveSize: 1, OriginLimit: 1,
 	}, "pilot")
 	if err != nil {
@@ -155,7 +159,7 @@ func checkQueuedOrigin(t *testing.T, f *fleet, manifest ferry.Manifest, id strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+agentToken)
+	req.Header.Set("Authorization", "Bearer "+testDevice(id, "branch", "stable").Token)
 	req.Header.Set("X-WaveDepot-Agent", id)
 	res, err := f.client.Do(req)
 	if err != nil {

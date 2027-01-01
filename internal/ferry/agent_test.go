@@ -6,9 +6,66 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 )
+
+func TestAgentWithdrawsStagedReadinessAndRepairsOutput(t *testing.T) {
+	coord := testCoordinator(t)
+	reports := make(chan Report, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var report Report
+		if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+			http.Error(w, "bad heartbeat", http.StatusBadRequest)
+			return
+		}
+		reports <- report
+		_ = json.NewEncoder(w).Encode(Assignment{ReleaseID: coord.manifest.ID})
+	}))
+	defer server.Close()
+	a, err := NewAgent(AgentConfig{
+		ID: "pilot", Site: "test-site", Ring: "pilot", Coordinator: server.URL, AgentToken: fixtureToken("pilot"),
+		DataDir: t.TempDir(), Port: 8090, Poll: time.Hour, Parallel: 1, Client: server.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := a.activate(ctx, coord.manifest); err != nil {
+		t.Fatal(err)
+	}
+	active := a.current
+	if err := os.WriteFile(active.chunkPath(0), []byte("sample update"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	active.ready[0] = true
+	run := func(want string) {
+		t.Helper()
+		if _, err := a.cycle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := <-reports; got.State != want {
+			t.Fatalf("heartbeat reported %s, want %s", got.State, want)
+		}
+	}
+	run("downloading")
+	run("staged")
+	if err := os.Remove(active.output); err != nil {
+		t.Fatal(err)
+	}
+	run("downloading")
+	run("staged")
+	if err := os.WriteFile(active.output, make([]byte, coord.manifest.Size), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Second)
+	if err := os.Chtimes(active.output, future, future); err != nil {
+		t.Fatal(err)
+	}
+	run("downloading")
+	run("staged")
+}
 
 func TestStagingHeartbeats(t *testing.T) {
 	for _, trial := range []struct {

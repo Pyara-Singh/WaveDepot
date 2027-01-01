@@ -38,10 +38,11 @@ type AgentConfig struct {
 }
 
 type localRelease struct {
-	manifest Manifest
-	cache    string
-	output   string
-	ready    []bool
+	manifest  Manifest
+	cache     string
+	output    string
+	ready     []bool
+	integrity fileIntegrity
 }
 
 func (r *localRelease) chunkPath(index int) string {
@@ -157,6 +158,9 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 	active := a.current
 	a.report.Ready = nil
 	if active != nil {
+		if a.report.State == "staged" && !active.integrity.matches(ctx, active.output, active.manifest) {
+			a.report.State = "downloading"
+		}
 		for index, ready := range active.ready {
 			if ready {
 				a.report.Ready = append(a.report.Ready, index)
@@ -178,7 +182,7 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 		if assignment.Manifest == nil || assignment.Manifest.ID != assignment.ReleaseID {
 			return 0, errors.New("coordinator returned an incomplete assignment")
 		}
-		if err := a.activate(*assignment.Manifest); err != nil {
+		if err := a.activate(ctx, *assignment.Manifest); err != nil {
 			return 0, err
 		}
 		// Announce recovered chunks and the assignment before downloading.
@@ -270,7 +274,7 @@ func (a *Agent) heartbeat(ctx context.Context) (Assignment, error) {
 	return result, err
 }
 
-func (a *Agent) activate(manifest Manifest) error {
+func (a *Agent) activate(ctx context.Context, manifest Manifest) error {
 	if err := manifest.Validate(); err != nil {
 		return err
 	}
@@ -296,7 +300,7 @@ func (a *Agent) activate(manifest Manifest) error {
 	a.mu.Unlock()
 	a.report.ReleaseID, a.report.State = manifest.ID, "downloading"
 	a.report.OriginBytes, a.report.PeerBytes, a.report.PeerFailures = 0, 0, 0
-	if !slices.Contains(release.ready, false) && stagedFileMatches(release) {
+	if !slices.Contains(release.ready, false) && release.integrity.matches(ctx, release.output, manifest) {
 		a.report.State = "staged"
 	}
 	return nil
@@ -414,17 +418,6 @@ func readChunk(release *localRelease, index int) ([]byte, error) {
 	}
 	defer file.Close()
 	return io.ReadAll(io.LimitReader(file, release.manifest.chunkLength(index)+1))
-}
-
-func stagedFileMatches(release *localRelease) bool {
-	file, err := os.Open(release.output)
-	if err != nil {
-		return false
-	}
-	defer file.Close()
-	digest := sha256.New()
-	length, err := io.Copy(digest, io.LimitReader(file, release.manifest.Size+1))
-	return err == nil && length == release.manifest.Size && hex.EncodeToString(digest.Sum(nil)) == release.manifest.SHA256
 }
 
 func (a *Agent) stage(ctx context.Context, release *localRelease) error {

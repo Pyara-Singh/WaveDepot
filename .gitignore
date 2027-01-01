@@ -3,3 +3,4 @@
 /releases/
 /state/
 *.exe
+*.enrollment.json
