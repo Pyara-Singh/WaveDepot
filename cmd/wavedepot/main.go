@@ -134,7 +134,7 @@ func agent(ctx context.Context, args []string) error {
 	flags.StringVar(&config.Coordinator, "coordinator", "http://127.0.0.1:8080", "coordinator origin")
 	flags.StringVar(&config.DataDir, "data", "", "agent storage directory")
 	flags.IntVar(&config.Parallel, "parallel", 4, "number of simultaneous chunk downloads")
-	flags.DurationVar(&config.Poll, "poll", time.Second, "heartbeat interval while idle")
+	flags.DurationVar(&config.Poll, "poll", time.Second, "heartbeat interval while idle or working on a release")
 	flags.BoolVar(&config.OriginOnly, "origin-only", false, "download directly from the origin")
 	listen := flags.String("listen", "127.0.0.1:0", "peer HTTP listen address")
 	ca := flags.String("trusted-ca", "", "additional CA certificate for the coordinator (PEM)")

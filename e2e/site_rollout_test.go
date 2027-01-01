@@ -47,7 +47,7 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 	waveStarted := make(chan struct{})
 	finishSeed := make(chan struct{})
 	finishWave := make(chan struct{})
-	var seedOnce, waveOnce, finishOnce sync.Once
+	var seedOnce, waveOnce, finishSeedOnce, finishWaveOnce sync.Once
 	handler := coord.Handler()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Throttle actual origin response writes while leaving heartbeat and LAN traffic fast.
@@ -67,8 +67,8 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(server.Close)
-	t.Cleanup(func() { finishOnce.Do(func() { close(finishWave) }) })
-	t.Cleanup(func() { close(finishSeed) })
+	t.Cleanup(func() { finishWaveOnce.Do(func() { close(finishWave) }) })
+	t.Cleanup(func() { finishSeedOnce.Do(func() { close(finishSeed) }) })
 	f := &fleet{t: t, exe: exe, release: release, address: server.URL, client: &http.Client{Timeout: 2 * time.Second}}
 	f.launch("pilot", "headquarters", "pilot", filepath.Join(root, "pilot"), false, "-parallel", "4")
 	f.launch("hq-stable", "headquarters", "stable", filepath.Join(root, "hq-stable"), false)
@@ -89,6 +89,14 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 		t.Fatalf("the cold site granted work outside its initial seed: %+v", branch)
 	}
 	checkQueuedOrigin(t, f, manifest, "branch-02")
+	// Leave the live seed blocked on the same chunk past its heartbeat TTL.
+	// A slow response must not cause the coordinator to elect another seed.
+	time.Sleep(ttl + 250*time.Millisecond)
+	slow := f.status()
+	branch = siteByName(t, slow, "branch")
+	if branch.Seed != "branch-01" || !branch.SeedOnline || branch.OriginInFlight != 1 || branch.Queued != 3 {
+		t.Fatalf("a live seed lost its assignment during a slow transfer: %+v", branch)
+	}
 	firstSeed.stop()
 	failedAt := time.Now()
 	eventual(t, "the offline seed to be replaced", func() bool {
@@ -111,7 +119,7 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 		t.Fatalf("the cold site did not hold its second wave: %+v", branch)
 	}
 	checkQueuedOrigin(t, f, manifest, "branch-04")
-	finishOnce.Do(func() { close(finishWave) })
+	finishWaveOnce.Do(func() { close(finishWave) })
 
 	last := f.wait("branch-04", "staged")
 	if last.PeerBytes != manifest.Size || last.OriginBytes != 0 {
@@ -128,7 +136,13 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 	if headquarters.OriginPeak != 1 || headquarters.OriginBytes != manifest.Size {
 		t.Fatalf("the warm site did not limit origin requests to one artifact: %+v", headquarters)
 	}
-	for _, id := range []string{"pilot", "hq-stable", "branch-02", "branch-03", "branch-04"} {
+	finishSeedOnce.Do(func() { close(finishSeed) })
+	f.launch("branch-01", "branch", "stable", filepath.Join(root, "branch-01"), false)
+	restarted := f.wait("branch-01", "staged")
+	if restarted.OriginBytes != 0 || restarted.PeerBytes != manifest.Size {
+		t.Fatalf("the restarted seed did not recover from its peers: %+v", restarted)
+	}
+	for _, id := range []string{"pilot", "hq-stable", "branch-01", "branch-02", "branch-03", "branch-04"} {
 		checkArtifact(t, filepath.Join(root, id), manifest, artifact)
 	}
 	t.Logf("Slow origin: 64 KiB per 100 ms per stream, cap=%d. Seed failover began in %s after kill. Branch waves=%d, origin bytes=%d, cap retries=%d. Warm site origin bytes=%d.",

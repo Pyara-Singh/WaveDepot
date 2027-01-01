@@ -101,7 +101,7 @@ func TestStagingHeartbeats(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			err = agent.stageWithHeartbeats(ctx, "current", func(ctx context.Context) error {
+			err = agent.withHeartbeats(ctx, "current", func(ctx context.Context) error {
 				if trial.want != nil {
 					<-ctx.Done()
 					return ctx.Err()

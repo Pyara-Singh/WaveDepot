@@ -58,7 +58,7 @@ type Agent struct {
 	report     Report
 }
 
-var errAssignmentChanged = errors.New("rollout assignment changed during assembly")
+var errAssignmentChanged = errors.New("rollout assignment changed")
 var errSiteOriginBusy = errors.New("site origin download limit reached")
 
 func NewAgent(config AgentConfig) (*Agent, error) {
@@ -201,7 +201,7 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 		}
 	}
 	if len(pending) == 0 {
-		err := a.stageWithHeartbeats(ctx, active.manifest.ID, func(ctx context.Context) error {
+		err := a.withHeartbeats(ctx, active.manifest.ID, func(ctx context.Context) error {
 			return a.stage(ctx, active)
 		})
 		if errors.Is(err, errAssignmentChanged) {
@@ -217,17 +217,27 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 	a.report.State = "downloading"
 	err = a.download(ctx, active, pending, assignment.Peers)
 	if errors.Is(err, errSiteOriginBusy) {
-		return time.Second + rand.N(250*time.Millisecond), nil
+		err = a.withHeartbeats(ctx, active.manifest.ID, func(ctx context.Context) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second + rand.N(250*time.Millisecond)):
+				return nil
+			}
+		})
+	}
+	if errors.Is(err, errAssignmentChanged) {
+		return 0, nil
 	}
 	return 0, err
 }
 
-func (a *Agent) stageWithHeartbeats(ctx context.Context, releaseID string, assemble func(context.Context) error) error {
+func (a *Agent) withHeartbeats(ctx context.Context, releaseID string, work func(context.Context) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		result <- assemble(ctx)
+		result <- work(ctx)
 		cancel()
 	}()
 
@@ -314,15 +324,23 @@ type transferResult struct {
 }
 
 func (a *Agent) download(ctx context.Context, release *localRelease, pending []int, peers []Peer) error {
-	results := make(chan transferResult, len(pending))
-	for _, index := range pending {
-		go func(index int) {
-			results <- a.downloadChunk(ctx, release, index, peers)
-		}(index)
-	}
+	var completed []transferResult
+	err := a.withHeartbeats(ctx, release.manifest.ID, func(ctx context.Context) error {
+		results := make(chan transferResult, len(pending))
+		for _, index := range pending {
+			go func(index int) {
+				results <- a.downloadChunk(ctx, release, index, peers)
+			}(index)
+		}
+		completed = make([]transferResult, 0, len(pending))
+		for range pending {
+			completed = append(completed, <-results)
+		}
+		return nil
+	})
+	// Heartbeats use the previous batch's snapshot while the workers run.
 	var failure error
-	for range pending {
-		result := <-results
+	for _, result := range completed {
 		a.report.PeerFailures += result.failures
 		if result.err != nil {
 			if failure == nil || !errors.Is(result.err, errSiteOriginBusy) {
@@ -338,6 +356,9 @@ func (a *Agent) download(ctx context.Context, release *localRelease, pending []i
 		} else {
 			a.report.OriginBytes += release.manifest.chunkLength(result.index)
 		}
+	}
+	if err != nil {
+		return err
 	}
 	return failure
 }
