@@ -1,16 +1,39 @@
 # WaveDepot
 
-WaveDepot distributes large update files to machines at a school, lab, or branch office. An agent fetches verified chunks from other machines at the same site, then falls back to the origin if a peer drops out or sends invalid bytes. A pilot ring can warm the LAN before the operator opens the rollout to the stable ring.
+WaveDepot distributes large software updates to managed machines in schools, labs, and branch offices. Agents exchange verified chunks with peers at the same site and fetch missing chunks from the origin. A coordinator gates stable rollout on pilot readiness and can limit each site's concurrent origin downloads.
 
-The Go binary contains the publisher, coordinator, agent, and web dashboard. Each coordinator serves one immutable release snapshot. Agents stage the verified artifact under `<data>/staged/<release-id>/<filename>`, where an existing installer or deployment tool can pick it up. The installer owns activation, rollback, and any platform-specific signature checks.
+**[Run the interactive demo](https://patchferry-demo.onrender.com/)** · No login required
 
-The rollout console adapts its sidebar, summary cards, and fleet table from the [Tabler Vertical Dashboard demo](https://preview.tabler.io/layout-vertical.html).
+## Try the demo
 
-## Try a local rollout
+1. Select **Run interactive demo**. One pilot downloads and verifies an 8 MiB test artifact while five stable agents wait.
+2. Once the pilot is staged, select **Release to stable ring** and confirm.
+3. Watch all six agents reach **Staged**. The fleet table shows verified chunks per agent, and the overview compares actual origin traffic with six direct downloads.
 
-Use Go 1.23 or later. These commands use PowerShell from the project directory.
+In a verified hosted run, the origin sent **8 MiB** and peers delivered **40 MiB**, an **83% reduction in origin traffic** compared with 48 MiB of direct downloads. The demo runs real WaveDepot coordinators and agents on loopback inside one Render instance. It uses synthetic agents and measures the delivery mechanism under loopback conditions. Each browser session gets a separate, short-lived fleet, with limits on launches and active runs.
 
-**Terminal 1. Publish and serve a release.**
+## Architecture
+
+```mermaid
+flowchart LR
+    P["CLI publisher"] -->|"Artifact and SHA-256 manifest"| C["Coordinator and origin"]
+    O["Rollout dashboard"] -->|"Fleet status and promotion"| C
+    C -->|"Manifest, peer list, origin fallback"| A["Site A agents"]
+    C -->|"Manifest, peer list, origin fallback"| B["Site B agents"]
+    A -->|"Verified chunks"| A
+    B -->|"Verified chunks"| B
+```
+
+- **Publish and verify.** The publisher snapshots the artifact and hashes each chunk and the assembled file. Agents verify chunks from either source, recheck cached chunks on restart, and stage the assembled file after verifying its digest.
+- **Discover peers by site.** Agents check in with their site and verified chunks. The coordinator returns eligible, recently seen peers at that site. Agents try peers within a bounded time budget and fall back to the origin after a failed, slow, or invalid transfer.
+- **Gate rollout.** All known pilots must be online and staged before promotion. Operators can require specific pilot IDs before they check in. With site waves enabled, each site starts with one seed and admits stable agents in bounded waves once the seed stages. A heartbeat timeout triggers seed replacement and pauses admission until the replacement stages.
+- **Protect the origin.** A per-site cap limits concurrent origin chunk responses, including retries and fallback traffic. Agents retry with backoff when a site reaches its cap. The dashboard shows each site's seed, wave, queued agents, and origin usage.
+
+## Run locally
+
+Use Go 1.23 or later. The example uses PowerShell from the repository root and local-only test credentials.
+
+**Terminal 1 — Build, publish, and serve**
 
 ```powershell
 New-Item -ItemType Directory -Force bin, demo-data | Out-Null
@@ -19,71 +42,64 @@ $env:WAVEDEPOT_AGENT_TOKEN = 'local-agent-demo'
 $env:WAVEDEPOT_ADMIN_TOKEN = 'local-admin-demo'
 [IO.File]::WriteAllBytes((Join-Path $PWD 'demo-data/update.bin'), [byte[]]::new(16MB))
 .\bin\wavedepot.exe publish -file demo-data/update.bin -release releases/demo
-.\bin\wavedepot.exe serve -release releases/demo
+.\bin\wavedepot.exe serve -release releases/demo -pilot-agents lab-pilot -site-wave-size 2 -site-origin-limit 1
 ```
 
-**Terminal 2. Start a pilot agent.**
+**Terminal 2 — Start a pilot**
 
 ```powershell
 $env:WAVEDEPOT_AGENT_TOKEN = 'local-agent-demo'
-.\bin\wavedepot.exe agent -id pilot-1 -site lab -ring pilot -data state/pilot
+.\bin\wavedepot.exe agent -id lab-pilot -site lab -ring pilot -data state/pilot
 ```
 
-**Terminal 3. Start a stable agent.**
+**Terminal 3 — Start a stable agent**
 
 ```powershell
 $env:WAVEDEPOT_AGENT_TOKEN = 'local-agent-demo'
-.\bin\wavedepot.exe agent -id lab-1 -site lab -ring stable -data state/lab
+.\bin\wavedepot.exe agent -id lab-stable -site lab -ring stable -data state/stable
 ```
 
-Open the [rollout console](http://127.0.0.1:8080), connect with `local-admin-demo`, and wait for the pilot to show **staged**. Select **Release to stable ring** and confirm the promotion. The stable agent should stage the same file with its bytes coming from the pilot. You can also use `wavedepot status` and `wavedepot promote` with the admin token set.
+Open the [local console](http://127.0.0.1:8080/) and enter `local-admin-demo`. Wait for the pilot to stage, then release to the stable ring. Both copies appear under their agent's `staged/<release-id>/` directory. Use `wavedepot status` or `wavedepot promote` to operate from a terminal with the admin token set.
 
-Stop the processes with Ctrl+C. Start the coordinator with the same release directory to retain its promotion. Publish to a fresh directory to try another pilot-first rollout.
+To repeat the pilot-first rollout, stop the processes with Ctrl+C, publish to a fresh release directory, and point `serve` at it. Restarting with the same release directory preserves promotion.
 
-## Run across a LAN
+### Run across a LAN
 
-- Give the coordinator a hostname and a TLS certificate for that hostname. Use `serve -listen 0.0.0.0:8080 -tls-cert server.pem -tls-key server-key.pem -release releases/demo`. Set distinct, deployment-specific agent and admin tokens on the coordinator. Give the admin token only to rollout operators.
-- Start each agent with a unique `-id`, its site's `-site` value, its own `-data` directory, and the fleet agent token. Set `-coordinator https://updates.example.org:8080 -listen 0.0.0.0:8090` using your own hostname. If the certificate uses a private CA, pass `-trusted-ca ca.pem` to the agent, and add the CA to the browser or operating system trust store for dashboard access.
-- Keep peer port 8090 reachable within the site. The coordinator uses the source IP it sees during check-in and the reported listen port. For peer discovery, agents must reach the coordinator directly with addresses other machines at the site can route to. The LAN data plane serves distributable artifacts over HTTP. The coordinator sends the trusted SHA-256 manifest over HTTPS, and receiving agents verify every chunk.
-- Allow disk space for both the verified chunk cache and the staged artifact, roughly twice the update size per agent. Keep the cache available while other agents need the update.
+- Serve the coordinator with `-listen 0.0.0.0:8080 -tls-cert server.pem -tls-key server-key.pem`. Use distinct deployment-specific enrollment and admin tokens.
+- Give each agent a unique `-id`, a `-site`, its own `-data` directory, and `-coordinator` pointing to the coordinator's HTTPS address. Set `-listen 0.0.0.0:8090` and allow that peer port within the site's network. Use `-trusted-ca` for a private CA.
+- Agents must check in from addresses other agents at the same site can reach. The coordinator uses the source IP it sees and the agent's reported listen port.
+- Allow roughly twice the artifact size per agent for its verified chunk cache and staged file. Peer HTTP endpoints are designed for distributable files on a trusted LAN.
 
-### Site-aware rollouts
-
-Enable waves and limit simultaneous origin downloads with:
+## Tests and benchmarks
 
 ```powershell
-.\bin\wavedepot.exe serve -release releases/demo -site-wave-size 2 -site-origin-limit 1
-```
-
-After pilot promotion, each site reuses a staged pilot when available or elects one agent to seed the release. Only the seed starts in a cold site. Once it stages the file, that site admits up to two stable agents at a time. The next wave waits until the current wave's online agents stage. Sites progress independently.
-
-When a seed's heartbeat expires, the site chooses an online replacement, preferring a staged copy and then the most verified chunks. It holds new waves while the replacement warms up. An incomplete offline agent frees its wave slot and can resume from its cache when readmitted.
-
-The origin cap counts concurrent chunk responses per site, including pilot traffic and origin fallback. It limits simultaneous transfers and does not set a bytes-per-second rate. Agents back off and retry when the origin is at capacity. The dashboard and `wavedepot status` show the seed, wave, queue, and origin use. Each flag defaults to zero, which disables that policy. Site and ring stay fixed for an agent ID while registered under these policies. Seed and wave assignments are rebuilt from check-ins after coordinator restart.
-
-## Transfer and recovery
-
-1. Publishing snapshots the payload and calculates each chunk's SHA-256 digest and the full artifact digest.
-2. Eligible agents register their verified chunks. The coordinator returns recently seen agents in the same site that have chunks for that release.
-3. Agents try those peers first and give peer attempts a bounded time budget. They download missing or rejected chunks from the origin, verify them, and make the chunk files visible atomically.
-4. Agents recheck their cached chunks after a process restart. After the last chunk arrives, they verify the assembled file and rename it into the staged location.
-
-The two rings are operator-controlled rollout groups for managed agents. Promotion requires at least one pilot, and all known pilots must be online and have staged the active release. Use `serve -pilot-agents pilot-1,pilot-2` to require specific pilots even before they first check in. The coordinator's `/healthz` checks origin availability.
-
-The fleet shares one enrollment token in this version. Peer endpoints are intended for distributable artifacts on a trusted LAN. Each agent uses a separate data directory. Fleet check-ins and transfer counters are in memory, while promotion and verified files persist on disk. The coordinator accepts up to 256 agent IDs at once and snapshots of up to 16,384 chunks.
-
-## End-to-end tests and benchmark
-
-```powershell
-go test -count=1 -v ./...
-go test -run TestSiteRolloutSlowLink -count=1 -v ./e2e
+go test -count=1 ./...
+go test -count=1 -v -run TestSiteRolloutSlowLink ./e2e
 $env:WAVEDEPOT_BENCH_AGENTS = '50'
-go test -run TestCLIEndToEnd -count=1 -v ./e2e
+go test -count=1 -v -run TestCLIEndToEnd ./e2e
 Remove-Item Env:WAVEDEPOT_BENCH_AGENTS
 ```
 
-The suite builds the CLI, starts real coordinator and agent processes on loopback, and compares the same artifact and rollout order with and without peers. It measures bytes served by the origin and time from pilot start until the entire fleet stages the file. The result includes the pilot's origin transfer. It checks staged file contents, stable-ring gating, authorization, persisted promotion, site separation, corrupt peer data, an interrupted peer stream, disk-backed resume after an agent is killed, and verified HTTPS to the coordinator.
+| Scenario | Direct origin traffic | WaveDepot origin traffic | Reduction |
+| --- | ---: | ---: | ---: |
+| Hosted demo, 6 agents and an 8 MiB artifact | 48 MiB | 8 MiB | 83% |
+| Local loopback benchmark, 50 agents and a 12,583,035-byte artifact | 629,151,750 bytes | 12,583,035 bytes | 98% |
 
-In a 50-agent loopback run with a 12,583,035-byte artifact, origin traffic fell from 629,151,750 bytes to 12,583,035 bytes, a **98% reduction**.
+Both totals include the pilot's origin transfer. These runs quantify origin offload on loopback. Completion time depends on link capacity, storage, cache warmup, and load.
 
-Loopback isolates the delivery mechanism. The byte counts show how much traffic reached the origin, while rollout times depend on link capacity, disk performance, cache warmup, and concurrent load.
+The [CLI end-to-end suite](e2e/rollout_test.go) checks actual staged files, authorization, pilot gating, persisted promotion, site separation, corrupt chunks, interrupted peer transfers, resume after process restart, and verified HTTPS. The [site rollout test](e2e/site_rollout_test.go) slows the origin stream and stops the seed during a rollout, then checks replacement, wave admission, and the origin cap. The [hosted demo suite](https://github.com/Pyara-Singh/WaveDepot/tree/infra/render-demo/cmd/hosted-demo) covers visitor isolation, repeat runs, expiry, cleanup, concurrency, rate limits, and failure responses.
+
+## Repository map
+
+| Path | Purpose |
+| --- | --- |
+| [`cmd/wavedepot`](cmd/wavedepot) | Publisher, coordinator, agent, and operator CLI |
+| [`internal/ferry`](internal/ferry) | Artifact verification, peer transfer, rollout policy, and embedded dashboard |
+| [`e2e`](e2e) | Process-level tests and origin traffic benchmark |
+| [`infra/render-demo` branch](https://github.com/Pyara-Singh/WaveDepot/tree/infra/render-demo) | Render entry point and isolated public demo |
+
+## Deployment scope
+
+Each coordinator serves one release. Promotion and verified files persist on disk, while fleet check-ins, site-wave assignments, and transfer counters are rebuilt or reset after restart. This version uses shared fleet enrollment and operator tokens. The installer is responsible for activation, rollback, and any platform-specific signature checks. The hosted demo and documented benchmarks use loopback. Physical LAN deployment remains unverified.
+
+The dashboard layout draws on the [Tabler Vertical Dashboard demo](https://preview.tabler.io/layout-vertical.html).
