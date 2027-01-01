@@ -1,6 +1,7 @@
 package ferry
 
 import (
+	"context"
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
@@ -175,12 +176,17 @@ func (c *Coordinator) HealthHandler(expectedAgents ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		if !c.originIntegrity.matches(r.Context(), filepath.Join(c.releaseDir, "payload"), c.manifest) || !c.fleetReady(expectedAgents) {
+		if !c.OriginAvailable(r.Context()) || !c.fleetReady(expectedAgents) {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
 			return
 		}
 		_, _ = io.WriteString(w, "ok\n")
 	}
+}
+
+// OriginAvailable verifies the release payload against its published digest.
+func (c *Coordinator) OriginAvailable(ctx context.Context) bool {
+	return c.originIntegrity.matches(ctx, filepath.Join(c.releaseDir, "payload"), c.manifest)
 }
 
 func (c *Coordinator) fleetReady(expected []string) bool {
@@ -360,7 +366,6 @@ func (c *Coordinator) origin(w http.ResponseWriter, r *http.Request) {
 			c.mu.Lock()
 			site.inFlight--
 			site.bytes += written
-			c.pruneSite(node.report.Site)
 			c.mu.Unlock()
 		}()
 	}
@@ -425,6 +430,11 @@ func (c *Coordinator) promotionReadiness(now time.Time) PromotionReadiness {
 }
 
 func (c *Coordinator) status(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, c.Snapshot())
+}
+
+// Snapshot returns the same fleet measurements as the authenticated status endpoint.
+func (c *Coordinator) Snapshot() Status {
 	now := time.Now()
 	c.mu.Lock()
 	release := c.manifest
@@ -448,7 +458,7 @@ func (c *Coordinator) status(w http.ResponseWriter, _ *http.Request) {
 	}
 	c.mu.Unlock()
 	sort.Slice(result.Nodes, func(i, j int) bool { return result.Nodes[i].ID < result.Nodes[j].ID })
-	writeJSON(w, result)
+	return result
 }
 
 func writeJSON(w http.ResponseWriter, value any) {

@@ -131,19 +131,6 @@ func (c *Coordinator) verifiedChunks(node session) int {
 	return 0
 }
 
-func (c *Coordinator) pruneSite(name string) {
-	site := c.sites[name]
-	if site == nil || site.inFlight != 0 {
-		return
-	}
-	for _, node := range c.nodes {
-		if node.report.Site == name {
-			return
-		}
-	}
-	delete(c.sites, name)
-}
-
 func (c *Coordinator) siteStatuses(now time.Time) []SiteStatus {
 	if len(c.sites) == 0 {
 		return nil
