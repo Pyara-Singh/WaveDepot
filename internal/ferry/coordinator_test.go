@@ -149,7 +149,7 @@ func TestOriginCapIsIndependentPerSiteAndReleasesOnDisconnect(t *testing.T) {
 	request := func(ctx context.Context, site string) *http.Request {
 		req := httptest.NewRequest(http.MethodGet, "/api/origin/"+coord.manifest.ID+"/0", nil).WithContext(ctx)
 		req.Header.Set("Authorization", "Bearer agent-token")
-		req.Header.Set("X-PatchFerry-Agent", site)
+		req.Header.Set("X-WaveDepot-Agent", site)
 		return req
 	}
 	ctx, cancel := context.WithCancel(context.Background())

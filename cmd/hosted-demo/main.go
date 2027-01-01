@@ -1,4 +1,4 @@
-// Command hosted-demo runs synthetic PatchFerry fleets behind Render's HTTPS edge.
+// Command hosted-demo runs synthetic WaveDepot fleets behind Render's HTTPS edge.
 package main
 
 import (
@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"wavedepot/internal/ferry"
 )
 
 func main() {
@@ -24,9 +26,9 @@ func main() {
 }
 
 func run() error {
-	admin := os.Getenv("PATCHFERRY_ADMIN_TOKEN")
+	admin := ferry.ConfigEnv("ADMIN_TOKEN")
 	if len(admin) < 32 {
-		return fmt.Errorf("PATCHFERRY_ADMIN_TOKEN must be a deployment-specific secret of at least 32 characters")
+		return fmt.Errorf("WAVEDEPOT_ADMIN_TOKEN must be a deployment-specific secret of at least 32 characters")
 	}
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -35,7 +37,7 @@ func run() error {
 	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
 		return fmt.Errorf("invalid PORT")
 	}
-	root, err := os.MkdirTemp("", "patchferry-hosted-demo-")
+	root, err := os.MkdirTemp("", "wavedepot-hosted-demo-")
 	if err != nil {
 		return err
 	}
@@ -60,7 +62,7 @@ func run() error {
 	demos := newDemoManager(ctx, root, source, demoDefaults)
 	defer demos.close()
 	server := newHTTPServer(publicHandler(operator, demos))
-	listener, err := net.Listen("tcp", net.JoinHostPort(os.Getenv("PATCHFERRY_BIND_HOST"), port))
+	listener, err := net.Listen("tcp", net.JoinHostPort(ferry.ConfigEnv("BIND_HOST"), port))
 	if err != nil {
 		return err
 	}
@@ -71,7 +73,7 @@ func run() error {
 		}
 		_ = server.Close()
 	}()
-	log.Printf("PatchFerry hosted demo serving %s with up to %d visitor fleets", listener.Addr(), demoDefaults.maxFleets)
+	log.Printf("WaveDepot hosted demo serving %s with up to %d visitor fleets", listener.Addr(), demoDefaults.maxFleets)
 	err = server.Serve(listener)
 	cancel()
 	if errors.Is(err, http.ErrServerClosed) {

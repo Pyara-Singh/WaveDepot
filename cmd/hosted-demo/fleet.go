@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"patchferry/internal/ferry"
+	"wavedepot/internal/ferry"
 )
 
 var fleetIDs = [...]string{"demo-pilot", "demo-stable-1", "demo-stable-2", "demo-stable-3", "demo-stable-4", "demo-stable-5"}

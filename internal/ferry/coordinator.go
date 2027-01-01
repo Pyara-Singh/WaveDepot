@@ -351,7 +351,11 @@ func (c *Coordinator) origin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.mu.Lock()
-	node, registered := c.nodes[r.Header.Get("X-PatchFerry-Agent")]
+	agentID := r.Header.Get(originAgentHeader)
+	if agentID == "" {
+		agentID = r.Header.Get(legacyOriginAgentHeader)
+	}
+	node, registered := c.nodes[agentID]
 	allowed := registered && c.eligible(node) && time.Since(node.seen) <= c.peerTTL
 	site := c.sites[node.report.Site]
 	limited := false

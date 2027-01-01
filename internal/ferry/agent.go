@@ -383,7 +383,8 @@ func (a *Agent) fetch(ctx context.Context, client *http.Client, address string, 
 	}
 	if origin {
 		req.Header.Set("Authorization", "Bearer "+a.config.AgentToken)
-		req.Header.Set("X-PatchFerry-Agent", a.config.ID)
+		req.Header.Set(originAgentHeader, a.config.ID)
+		req.Header.Set(legacyOriginAgentHeader, a.config.ID)
 	}
 	res, err := client.Do(req)
 	if err != nil {

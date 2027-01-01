@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"patchferry/internal/ferry"
+	"wavedepot/internal/ferry"
 )
 
 const (
@@ -61,7 +61,7 @@ type process struct {
 func start(t *testing.T, exe string, args ...string) *process {
 	t.Helper()
 	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), "PATCHFERRY_ADMIN_TOKEN="+adminToken, "PATCHFERRY_AGENT_TOKEN="+agentToken)
+	cmd.Env = append(os.Environ(), "WAVEDEPOT_ADMIN_TOKEN="+adminToken, "WAVEDEPOT_AGENT_TOKEN="+agentToken)
 	proc := &process{cmd: cmd, done: make(chan struct{})}
 	cmd.Stdout, cmd.Stderr = &proc.output, &proc.output
 	if err := cmd.Start(); err != nil {
@@ -189,7 +189,7 @@ func (f *fleet) wait(id, state string) ferry.NodeStatus {
 func (f *fleet) promote() {
 	f.t.Helper()
 	cmd := exec.Command(f.exe, "promote", "-coordinator", f.address)
-	cmd.Env = append(os.Environ(), "PATCHFERRY_ADMIN_TOKEN="+adminToken)
+	cmd.Env = append(os.Environ(), "WAVEDEPOT_ADMIN_TOKEN="+adminToken)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		f.t.Fatalf("promote: %v\n%s", err, output)
 	}
@@ -229,11 +229,11 @@ func checkArtifact(t *testing.T, agentDir string, manifest ferry.Manifest, origi
 
 func buildCLI(t *testing.T) string {
 	t.Helper()
-	exe := filepath.Join(t.TempDir(), "patchferry")
+	exe := filepath.Join(t.TempDir(), "wavedepot")
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
 	}
-	if output, err := exec.Command("go", "build", "-o", exe, "../cmd/patchferry").CombinedOutput(); err != nil {
+	if output, err := exec.Command("go", "build", "-o", exe, "../cmd/wavedepot").CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v\n%s", err, output)
 	}
 	return exe
@@ -244,10 +244,10 @@ func TestCLIEndToEnd(t *testing.T) {
 	artifact := make([]byte, 12<<20+123)
 	_, _ = rand.New(rand.NewSource(19)).Read(artifact)
 	agents := 5
-	if raw := os.Getenv("PATCHFERRY_BENCH_AGENTS"); raw != "" {
+	if raw := os.Getenv("WAVEDEPOT_BENCH_AGENTS"); raw != "" {
 		count, err := strconv.Atoi(raw)
 		if err != nil || count < 2 || count > 100 {
-			t.Fatal("PATCHFERRY_BENCH_AGENTS must be between 2 and 100")
+			t.Fatal("WAVEDEPOT_BENCH_AGENTS must be between 2 and 100")
 		}
 		agents = count
 	}
@@ -334,7 +334,7 @@ func testTLS(t *testing.T, exe string, artifact []byte) {
 	}
 	now := time.Now()
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "PatchFerry test CA"},
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "WaveDepot test CA"},
 		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
 		IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)}, IsCA: true, BasicConstraintsValid: true,
 		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,

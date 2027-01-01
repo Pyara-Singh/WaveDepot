@@ -11,10 +11,10 @@ import (
 	"sync"
 	"time"
 
-	"patchferry/internal/ferry"
+	"wavedepot/internal/ferry"
 )
 
-const demoCookie = "patchferry_demo"
+const demoCookie = "wavedepot_demo"
 
 type demoLimits struct {
 	maxFleets, startsPerMinute, clientStartsPerMinute int
@@ -83,13 +83,13 @@ func sameOrigin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		site := r.Header.Get("Sec-Fetch-Site")
 		if site == "cross-site" || site == "same-site" {
-			demoError(w, http.StatusForbidden, "Open the demo directly in PatchFerry.")
+			demoError(w, http.StatusForbidden, "Open the demo directly in WaveDepot.")
 			return
 		}
 		if raw := r.Header.Get("Origin"); raw != "" {
 			origin, err := url.Parse(raw)
 			if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") || origin.Host != r.Host {
-				demoError(w, http.StatusForbidden, "Open the demo directly in PatchFerry.")
+				demoError(w, http.StatusForbidden, "Open the demo directly in WaveDepot.")
 				return
 			}
 		}

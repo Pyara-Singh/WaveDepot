@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"patchferry/internal/ferry"
+	"wavedepot/internal/ferry"
 )
 
 func TestSiteRolloutSlowLink(t *testing.T) {
@@ -49,7 +49,7 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 		// Throttle actual origin response writes while leaving heartbeat and LAN traffic fast.
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/origin/") {
 			slow := &slowOriginWriter{ResponseWriter: w, context: r.Context()}
-			switch r.Header.Get("X-PatchFerry-Agent") {
+			switch r.Header.Get("X-WaveDepot-Agent") {
 			case "branch-01":
 				slow.firstWrite = func() { seedOnce.Do(func() { close(chunkStarted) }) }
 				slow.resume = finishSeed
@@ -156,7 +156,7 @@ func checkQueuedOrigin(t *testing.T, f *fleet, manifest ferry.Manifest, id strin
 		t.Fatal(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+agentToken)
-	req.Header.Set("X-PatchFerry-Agent", id)
+	req.Header.Set("X-WaveDepot-Agent", id)
 	res, err := f.client.Do(req)
 	if err != nil {
 		t.Fatal(err)

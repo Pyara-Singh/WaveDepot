@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"patchferry/internal/ferry"
+	"wavedepot/internal/ferry"
 )
 
 const testAdminToken = "operator-test-secret-kept-server-side"
