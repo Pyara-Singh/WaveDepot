@@ -2,7 +2,7 @@
 
 WaveDepot distributes large software updates to managed machines in schools, labs, and branch offices. Agents exchange verified chunks with peers at the same site and fetch missing chunks from the origin. A coordinator gates stable rollout on pilot readiness and can limit each site's concurrent origin downloads.
 
-**[Run the interactive demo](https://patchferry-demo.onrender.com/)** · No login required
+**[Run the interactive demo](https://pyara-singh.netlify.app/wavedepot)** · [Direct hosting link](https://patchferry-demo.onrender.com/) · No login required
 
 ## Try the demo
 
