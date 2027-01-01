@@ -42,11 +42,13 @@ type localRelease struct {
 	cache     string
 	output    string
 	ready     []bool
+	positions map[string][]int
+	cached    []bool
 	integrity fileIntegrity
 }
 
 func (r *localRelease) chunkPath(index int) string {
-	return filepath.Join(r.cache, strconv.Itoa(index))
+	return filepath.Join(r.cache, r.manifest.Chunks[index])
 }
 
 type Agent struct {
@@ -56,6 +58,8 @@ type Agent struct {
 	mu         sync.RWMutex
 	current    *localRelease
 	report     Report
+	pollHint   time.Duration
+	scheduling bool
 }
 
 var errAssignmentChanged = errors.New("rollout assignment changed")
@@ -136,6 +140,7 @@ func (a *Agent) serveChunk(w http.ResponseWriter, req *http.Request) {
 }
 
 func (a *Agent) Run(ctx context.Context) {
+	defer a.peerClient.CloseIdleConnections()
 	for ctx.Err() == nil {
 		delay, err := a.cycle(ctx)
 		if err != nil && ctx.Err() == nil {
@@ -143,7 +148,7 @@ func (a *Agent) Run(ctx context.Context) {
 				a.report.State = "retrying"
 			}
 			log.Printf("%s: %v", a.config.ID, err)
-			delay = a.config.Poll
+			delay = a.pollInterval()
 		}
 		if delay > 0 {
 			select {
@@ -154,9 +159,17 @@ func (a *Agent) Run(ctx context.Context) {
 	}
 }
 
+func (a *Agent) pollInterval() time.Duration {
+	if a.pollHint > 0 {
+		return min(a.config.Poll, a.pollHint)
+	}
+	return a.config.Poll
+}
+
 func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 	active := a.current
 	a.report.Ready = nil
+	a.report.CacheBytes = 0
 	if active != nil {
 		if a.report.State == "staged" && !active.integrity.matches(ctx, active.output, active.manifest) {
 			a.report.State = "downloading"
@@ -164,6 +177,9 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 		for index, ready := range active.ready {
 			if ready {
 				a.report.Ready = append(a.report.Ready, index)
+				if active.cached[index] {
+					a.report.CacheBytes += active.manifest.chunkLength(index)
+				}
 			}
 		}
 	}
@@ -176,7 +192,7 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 		a.current = nil
 		a.mu.Unlock()
 		a.report.ReleaseID, a.report.State = "", "waiting"
-		return a.config.Poll, nil
+		return a.pollInterval(), nil
 	}
 	if active == nil || active.manifest.ID != assignment.ReleaseID {
 		if assignment.Manifest == nil || assignment.Manifest.ID != assignment.ReleaseID {
@@ -189,11 +205,19 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 		return 0, nil
 	}
 	if a.report.State == "staged" {
-		return a.config.Poll, nil
+		return a.pollInterval(), nil
 	}
-	pending := make([]int, 0, a.config.Parallel)
+	parallel := a.config.Parallel
+	slots := parallel
+	if assignment.OriginSlots != nil {
+		slots = min(parallel, max(0, *assignment.OriginSlots))
+		if len(assignment.Peers) == 0 {
+			parallel = max(1, slots)
+		}
+	}
+	pending := make([]int, 0, parallel)
 	for index, ready := range active.ready {
-		if !ready {
+		if !ready && active.positions[active.manifest.Chunks[index]][0] == index {
 			pending = append(pending, index)
 			if len(pending) == cap(pending) {
 				break
@@ -215,7 +239,10 @@ func (a *Agent) cycle(ctx context.Context) (time.Duration, error) {
 		return 0, nil
 	}
 	a.report.State = "downloading"
-	err = a.download(ctx, active, pending, assignment.Peers)
+	err = a.download(ctx, active, pending, assignment.Peers, slots)
+	if errors.Is(err, errNoOriginSlot) {
+		return min(a.pollInterval(), 100*time.Millisecond+rand.N(100*time.Millisecond)), nil
+	}
 	if errors.Is(err, errSiteOriginBusy) {
 		err = a.withHeartbeats(ctx, active.manifest.ID, func(ctx context.Context) error {
 			select {
@@ -241,7 +268,7 @@ func (a *Agent) withHeartbeats(ctx context.Context, releaseID string, work func(
 		cancel()
 	}()
 
-	ticker := time.NewTicker(a.config.Poll)
+	ticker := time.NewTicker(a.pollInterval())
 	defer ticker.Stop()
 	for {
 		select {
@@ -251,6 +278,7 @@ func (a *Agent) withHeartbeats(ctx context.Context, releaseID string, work func(
 			return <-result
 		case <-ticker.C:
 			assignment, err := a.heartbeat(ctx)
+			ticker.Reset(a.pollInterval())
 			if err == nil && assignment.ReleaseID != releaseID {
 				cancel()
 				<-result
@@ -261,7 +289,11 @@ func (a *Agent) withHeartbeats(ctx context.Context, releaseID string, work func(
 }
 
 func (a *Agent) heartbeat(ctx context.Context) (Assignment, error) {
-	payload, err := json.Marshal(a.report)
+	report := a.report
+	if !a.scheduling {
+		report.CacheBytes = 0
+	}
+	payload, err := json.Marshal(report)
 	if err != nil {
 		return Assignment{}, err
 	}
@@ -271,6 +303,7 @@ func (a *Agent) heartbeat(ctx context.Context) (Assignment, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+a.config.AgentToken)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(schedulingHeader, "1")
 	res, err := a.client.Do(req)
 	if err != nil {
 		return Assignment{}, err
@@ -281,6 +314,10 @@ func (a *Agent) heartbeat(ctx context.Context) (Assignment, error) {
 	}
 	var result Assignment
 	err = decodeJSON(res.Body, &result, maxManifestJSON)
+	if err == nil {
+		a.scheduling = res.Header.Get(schedulingHeader) == "1"
+		a.pollHint = time.Duration(result.PollMillis) * time.Millisecond
+	}
 	return result, err
 }
 
@@ -288,7 +325,7 @@ func (a *Agent) activate(ctx context.Context, manifest Manifest) error {
 	if err := manifest.Validate(); err != nil {
 		return err
 	}
-	cache := filepath.Join(a.config.DataDir, "cache", manifest.ID)
+	cache := filepath.Join(a.config.DataDir, "cache", "sha256")
 	staged := filepath.Join(a.config.DataDir, "staged", manifest.ID)
 	for _, directory := range []string{cache, staged} {
 		if err := os.MkdirAll(directory, 0o700); err != nil {
@@ -297,23 +334,67 @@ func (a *Agent) activate(ctx context.Context, manifest Manifest) error {
 	}
 	release := &localRelease{
 		manifest: manifest, cache: cache, output: filepath.Join(staged, manifest.Name),
-		ready: make([]bool, len(manifest.Chunks)),
+		ready: make([]bool, len(manifest.Chunks)), cached: make([]bool, len(manifest.Chunks)),
+		positions: make(map[string][]int, len(manifest.Chunks)),
 	}
-	for index := range release.ready {
-		data, err := readChunk(release, index)
-		if err == nil {
-			release.ready[index] = manifest.verifyChunk(index, data)
+	for index, digest := range manifest.Chunks {
+		release.positions[digest] = append(release.positions[digest], index)
+	}
+	// Scanning a large cache can outlast a heartbeat. Only publish the new
+	// release to peer handlers after the scan and assignment check finish.
+	var alreadyStaged bool
+	err := a.withHeartbeats(ctx, manifest.ID, func(ctx context.Context) error {
+		if err := a.recoverCache(ctx, release); err != nil {
+			return err
 		}
+		alreadyStaged = !slices.Contains(release.ready, false) && release.integrity.matches(ctx, release.output, manifest)
+		return ctx.Err()
+	})
+	if err != nil {
+		return err
 	}
 	a.mu.Lock()
 	a.current = release
 	a.mu.Unlock()
 	a.report.ReleaseID, a.report.State = manifest.ID, "downloading"
 	a.report.OriginBytes, a.report.PeerBytes, a.report.PeerFailures = 0, 0, 0
-	if !slices.Contains(release.ready, false) && release.integrity.matches(ctx, release.output, manifest) {
+	if alreadyStaged {
 		a.report.State = "staged"
 	}
 	return nil
+}
+
+func (a *Agent) recoverCache(ctx context.Context, release *localRelease) error {
+	m := release.manifest
+	for digest, positions := range release.positions {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		index := positions[0]
+		data, err := readChunk(release, index)
+		if err != nil || !m.verifyChunk(index, data) {
+			// Import verified partial downloads from pre-deduplication agents.
+			legacy := filepath.Join(a.config.DataDir, "cache", m.ID, strconv.Itoa(index))
+			data, err = readBounded(legacy, m.chunkLength(index))
+			if err != nil || !m.verifyChunk(index, data) {
+				continue
+			}
+			if err := storeChunk(release, index, data); err != nil {
+				return err
+			}
+		}
+		release.mark(digest, true, -1)
+	}
+	return nil
+}
+
+// All occurrences use the same verified file. Only the fetched occurrence
+// counts as network traffic, even when a manifest repeats the same digest.
+func (r *localRelease) mark(digest string, ready bool, fetched int) {
+	for _, index := range r.positions[digest] {
+		r.ready[index] = ready
+		r.cached[index] = ready && index != fetched
+	}
 }
 
 type transferResult struct {
@@ -323,13 +404,18 @@ type transferResult struct {
 	err      error
 }
 
-func (a *Agent) download(ctx context.Context, release *localRelease, pending []int, peers []Peer) error {
+var errNoOriginSlot = errors.New("waiting for a free origin slot")
+
+func (a *Agent) download(ctx context.Context, release *localRelease, pending []int, peers []Peer, slots int) error {
+	// Peer transfers retain full parallelism. Limit even the fallbacks from
+	// slow or corrupt peers to the coordinator's most recent slot count.
+	origin := make(chan struct{}, slots)
 	var completed []transferResult
 	err := a.withHeartbeats(ctx, release.manifest.ID, func(ctx context.Context) error {
 		results := make(chan transferResult, len(pending))
 		for _, index := range pending {
 			go func(index int) {
-				results <- a.downloadChunk(ctx, release, index, peers)
+				results <- a.downloadChunk(ctx, release, index, peers, origin)
 			}(index)
 		}
 		completed = make([]transferResult, 0, len(pending))
@@ -349,7 +435,7 @@ func (a *Agent) download(ctx context.Context, release *localRelease, pending []i
 			continue
 		}
 		a.mu.Lock()
-		release.ready[result.index] = true
+		release.mark(release.manifest.Chunks[result.index], true, result.index)
 		a.mu.Unlock()
 		if result.peer {
 			a.report.PeerBytes += release.manifest.chunkLength(result.index)
@@ -363,7 +449,7 @@ func (a *Agent) download(ctx context.Context, release *localRelease, pending []i
 	return failure
 }
 
-func (a *Agent) downloadChunk(ctx context.Context, release *localRelease, index int, peers []Peer) transferResult {
+func (a *Agent) downloadChunk(ctx context.Context, release *localRelease, index int, peers []Peer, origin chan struct{}) transferResult {
 	result := transferResult{index: index}
 	suffix := "/" + release.manifest.ID + "/" + strconv.Itoa(index)
 	var data []byte
@@ -389,16 +475,31 @@ func (a *Agent) downloadChunk(ctx context.Context, release *localRelease, index 
 		break
 	}
 	if !result.peer {
+		if cap(origin) == 0 {
+			result.err = errNoOriginSlot
+			return result
+		}
+		select {
+		case origin <- struct{}{}:
+		case <-ctx.Done():
+			result.err = ctx.Err()
+			return result
+		}
 		data, result.err = a.fetch(ctx, a.client, a.config.Coordinator+"/api/origin"+suffix, release, index, true)
+		<-origin
 		if result.err != nil {
 			return result
 		}
 	}
-	result.err = writeAtomic(release.chunkPath(index), func(file *os.File) error {
+	result.err = storeChunk(release, index, data)
+	return result
+}
+
+func storeChunk(release *localRelease, index int, data []byte) error {
+	return writeAtomic(release.chunkPath(index), func(file *os.File) error {
 		_, err := file.Write(data)
 		return err
 	})
-	return result
 }
 
 func (a *Agent) fetch(ctx context.Context, client *http.Client, address string, release *localRelease, index int, origin bool) ([]byte, error) {
@@ -433,12 +534,16 @@ func (a *Agent) fetch(ctx context.Context, client *http.Client, address string, 
 }
 
 func readChunk(release *localRelease, index int) ([]byte, error) {
-	file, err := os.Open(release.chunkPath(index))
+	return readBounded(release.chunkPath(index), release.manifest.chunkLength(index))
+}
+
+func readBounded(path string, length int64) ([]byte, error) {
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	return io.ReadAll(io.LimitReader(file, release.manifest.chunkLength(index)+1))
+	return io.ReadAll(io.LimitReader(file, length+1))
 }
 
 func (a *Agent) stage(ctx context.Context, release *localRelease) error {
@@ -452,7 +557,7 @@ func (a *Agent) stage(ctx context.Context, release *localRelease) error {
 			data, err := readChunk(release, index)
 			if err != nil || !release.manifest.verifyChunk(index, data) {
 				a.mu.Lock()
-				release.ready[index] = false
+				release.mark(release.manifest.Chunks[index], false, -1)
 				a.mu.Unlock()
 				return fmt.Errorf("cached chunk %d failed verification; will download it again", index)
 			}

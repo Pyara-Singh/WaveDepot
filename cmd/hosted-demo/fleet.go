@@ -69,7 +69,7 @@ func startFleet(parent context.Context, base, source, admin string) (_ *fleet, e
 	if _, err := ferry.Publish(source, release, ferry.DefaultChunkSize); err != nil {
 		return nil, err
 	}
-	f.coordinator, err = ferry.NewCoordinator(release, devices, admin, 30*time.Second, ferry.SitePolicy{WaveSize: 1, OriginLimit: 1})
+	f.coordinator, err = ferry.NewCoordinator(release, devices, admin, 30*time.Second, ferry.SitePolicy{WaveSize: 1, OriginLimit: 1, SeedTimeout: 750 * time.Millisecond})
 	if err != nil {
 		return nil, err
 	}

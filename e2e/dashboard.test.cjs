@@ -85,3 +85,20 @@ test("standalone coordinators show operator sign-in", async () => {
   assert.equal(element("demo-landing").hidden, true);
   assert.equal(element("access").hidden, false);
 });
+
+test("verified cache bytes stay separate from network traffic", async () => {
+  const snapshot = {
+    phase: "pilot", release: { id: "123456789012345", name: "update.bin", size: 4096 },
+    nodes: [{ id: "seed", site: "lab", ring: "pilot", online: true, state: "staged", cache_bytes: 3072, peer_bytes: 0 }],
+    promotion: { allowed: true, pilots: 1, staged: 1 }, origin_bytes: 1024, chunk_count: 4,
+  };
+  const element = mount(async (path) => path === "/api/demo"
+    ? new Response("not found", { status: 404 }) : Response.json(snapshot));
+  await setImmediate();
+  element("search").value = "no matching rows";
+  await element("connect").handlers.get("submit")({ preventDefault() {} });
+  assert.equal(element("cache-summary").textContent, "3.0 KiB reused from verified local chunks.");
+  assert.equal(element("transfer-origin").textContent, "1.0 KiB");
+  assert.equal(element("transfer-peers").textContent, "0 B");
+  assert.equal(element("transfer-bar").value, 0);
+});

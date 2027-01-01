@@ -85,6 +85,7 @@ function render(next) {
   status = next;
   const { release, phase, nodes, origin_bytes: originBytes, chunk_count: chunks } = status;
   const peerBytes = nodes.reduce((total, node) => total + node.peer_bytes, 0);
+  const cacheBytes = nodes.reduce((total, node) => total + (node.cache_bytes ?? 0), 0);
   const staged = nodes.filter((node) => node.state === "staged" && node.online);
   const online = nodes.filter((node) => node.online).length;
   const demo = session?.mode === "demo";
@@ -116,7 +117,8 @@ function render(next) {
   meter.setAttribute("aria-label", `Percentage delivered by ${demo ? "loopback" : "LAN"} peers`);
   element("transfer-summary").textContent = total
     ? `${Math.round(share)}% of transferred bytes came from ${demo ? "loopback" : "LAN"} peers.`
-    : "Waiting for the first transfer.";
+    : cacheBytes ? "No network transfers yet." : "Waiting for the first transfer.";
+  message("cache-summary", cacheBytes ? `${formatBytes(cacheBytes)} reused from verified local chunks.` : "");
   element("transfer-origin").textContent = formatBytes(originBytes);
   element("transfer-peers").textContent = formatBytes(peerBytes);
   if (demo) {

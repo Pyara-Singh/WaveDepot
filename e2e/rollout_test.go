@@ -397,7 +397,7 @@ func testFaults(t *testing.T, exe string, artifact []byte) {
 	seedPath := filepath.Join(root, "seed")
 	seed := f.launch("seed", "lab", "pilot", seedPath, false)
 	f.wait("seed", "staged")
-	cache := filepath.Join(seedPath, "cache", manifest.ID, "0")
+	cache := filepath.Join(seedPath, "cache", "sha256", manifest.Chunks[0])
 	if err := os.WriteFile(cache, make([]byte, chunkSize), 0o600); err != nil {
 		t.Fatal(err)
 	}

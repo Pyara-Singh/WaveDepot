@@ -11,6 +11,7 @@ import (
 type SitePolicy struct {
 	WaveSize    int
 	OriginLimit int
+	SeedTimeout time.Duration
 }
 
 type SiteStatus struct {
@@ -35,6 +36,7 @@ func (p SitePolicy) enabled() bool { return p.WaveSize > 0 || p.OriginLimit > 0 
 // Site state and admission decisions are protected by the coordinator mutex.
 type siteRollout struct {
 	seed      string
+	standby   string
 	wave      int
 	inFlight  int
 	peak      int
@@ -48,7 +50,36 @@ func (c *Coordinator) staged(node session) bool {
 }
 
 func (c *Coordinator) online(node session, now time.Time) bool {
-	return !node.seen.IsZero() && now.Sub(node.seen) <= c.peerTTL
+	ttl := c.peerTTL
+	if node.timeout > 0 {
+		ttl = min(ttl, node.timeout)
+	}
+	return !node.seen.IsZero() && now.Sub(node.seen) <= ttl
+}
+
+// schedule runs under c.mu. Slots are a snapshot, never a reservation.
+// Only a warming seed and one standby need a faster heartbeat. The seed
+// must first acknowledge its assignment before we apply the shorter TTL.
+func (c *Coordinator) schedule(report Report, assignment *Assignment) {
+	site := c.sites[report.Site]
+	if site == nil {
+		return
+	}
+	if c.policy.OriginLimit > 0 {
+		available := max(0, c.policy.OriginLimit-site.inFlight)
+		assignment.OriginSlots = &available
+	}
+	timeout := min(c.policy.SeedTimeout, c.peerTTL)
+	if timeout == 0 || site.seed == "" || c.staged(c.nodes[site.seed]) ||
+		(report.ID != site.seed && report.ID != site.standby) {
+		return
+	}
+	assignment.PollMillis = int(max(1, (timeout / 6).Milliseconds()))
+	if report.ID == site.seed && report.ReleaseID == c.manifest.ID {
+		node := c.nodes[report.ID]
+		node.timeout = timeout
+		c.nodes[report.ID] = node
+	}
 }
 
 func (c *Coordinator) advanceSite(name string, now time.Time) {
@@ -56,7 +87,12 @@ func (c *Coordinator) advanceSite(name string, now time.Time) {
 		return
 	}
 	site := c.sites[name]
-	var candidates []session
+	site.standby = ""
+	seed := c.nodes[site.seed]
+	elect := seed.report.Site != name || !c.online(seed, now)
+	if elect {
+		seed = session{}
+	}
 	var queued []string
 	wavePending := false
 	for id, node := range c.nodes {
@@ -70,7 +106,9 @@ func (c *Coordinator) advanceSite(name string, now time.Time) {
 			}
 			continue
 		}
-		candidates = append(candidates, node)
+		if elect && (seed.report.ID == "" || c.compareSeeds(node, seed) < 0) {
+			seed = node
+		}
 		if node.report.Ring == "stable" && !c.staged(node) {
 			if node.wave == 0 {
 				queued = append(queued, id)
@@ -79,21 +117,25 @@ func (c *Coordinator) advanceSite(name string, now time.Time) {
 			}
 		}
 	}
-	seed := c.nodes[site.seed]
-	if seed.report.Site != name || !c.online(seed, now) {
-		site.seed = ""
-		if len(candidates) == 0 {
+	if elect {
+		site.seed = seed.report.ID
+		if site.seed == "" {
 			return
 		}
-		slices.SortFunc(candidates, c.compareSeeds)
-		seed = candidates[0]
-		site.seed = seed.report.ID
 		if seed.report.Ring == "stable" && seed.wave == 0 {
 			seed.wave = seedAdmission
 			c.nodes[site.seed] = seed
 		}
 	}
-	if !c.staged(seed) || wavePending || len(queued) == 0 {
+	if !c.staged(seed) {
+		for _, id := range queued {
+			if id != site.seed && (site.standby == "" || id < site.standby) {
+				site.standby = id
+			}
+		}
+		return
+	}
+	if wavePending || len(queued) == 0 {
 		return
 	}
 	slices.Sort(queued)

@@ -27,7 +27,7 @@ func LoadDevices(path string) ([]Device, error) {
 	}
 	defer file.Close()
 	var devices []Device
-	if err := decodeJSON(file, &devices, maxReportJSON); err != nil {
+	if err := decodeJSON(file, &devices, 1<<20); err != nil {
 		return nil, errors.New("invalid device enrollment file")
 	}
 	return devices, nil

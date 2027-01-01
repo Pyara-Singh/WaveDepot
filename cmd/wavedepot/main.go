@@ -77,6 +77,7 @@ func serve(ctx context.Context, args []string) error {
 	cert := flags.String("tls-cert", "", "coordinator TLS certificate (PEM)")
 	key := flags.String("tls-key", "", "coordinator TLS private key (PEM)")
 	peerTTL := flags.Duration("peer-ttl", 30*time.Second, "time before an agent is considered offline")
+	seedTimeout := flags.Duration("seed-timeout", 750*time.Millisecond, "heartbeat timeout for a warming site seed on low-latency networks (0 uses peer TTL)")
 	pilotAgents := flags.String("pilot-agents", "", "comma-separated pilot IDs required for promotion")
 	enrollment := flags.String("enrollment", "", "JSON file of device IDs, sites, rings, and individual tokens")
 	siteWaveSize := flags.Int("site-wave-size", 0, "agents per site wave after its seed stages; 0 disables waves")
@@ -108,7 +109,7 @@ func serve(ctx context.Context, args []string) error {
 			requiredPilots[index] = strings.TrimSpace(requiredPilots[index])
 		}
 	}
-	policy := ferry.SitePolicy{WaveSize: *siteWaveSize, OriginLimit: *siteOriginLimit}
+	policy := ferry.SitePolicy{WaveSize: *siteWaveSize, OriginLimit: *siteOriginLimit, SeedTimeout: *seedTimeout}
 	devices, err := ferry.LoadDevices(*enrollment)
 	if err != nil {
 		return err

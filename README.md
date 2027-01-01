@@ -1,8 +1,10 @@
 # WaveDepot
 
-WaveDepot distributes large software updates to managed machines in schools, labs, and branch offices. Agents exchange verified chunks with peers at the same site and fetch missing chunks from the origin. A coordinator gates stable rollout on pilot readiness and can limit each site's concurrent origin downloads.
+WaveDepot distributes software updates to managed machines in schools, labs, and branch offices. Agents reuse verified chunks across versions, exchange missing chunks at the same site, and fall back to the origin. A coordinator gates stable rollout on pilot readiness and limits concurrent origin downloads per site.
 
 **[Run the interactive demo](https://wavedepot.onrender.com/)** · No login required
+
+In a [500-agent loopback test](#tests-and-benchmarks), every agent staged two releases. When one of ten chunks changed, the origin sent just that chunk once for the site. In a separate slow-link comparison, adaptive scheduling cut the median rollout time by **27.2%**.
 
 ## Try the demo
 
@@ -24,10 +26,12 @@ flowchart LR
     B -->|"Verified chunks"| B
 ```
 
-- **Publish and verify.** The publisher snapshots the artifact and hashes each chunk and the assembled file. Agents verify chunks from either source, recheck cached chunks on restart, and stage the assembled file after verifying its digest.
+- **Publish and verify.** The publisher snapshots the artifact and hashes each chunk and the assembled file. Agents validate the length and SHA-256 digest of each chunk and the complete file before staging.
+- **Reuse verified content.** Each device stores one copy of each chunk under its SHA-256 digest. Chunks can move within a file or repeat across releases. On activation the agent verifies matches against the new manifest and downloads missing or corrupt content. The dashboard reports local reuse separately from network traffic.
 - **Discover peers by site.** Agents check in with their site and verified chunks. The coordinator returns eligible, recently seen peers at that site. Agents try peers within a bounded time budget and fall back to the origin after a failed, slow, or invalid transfer.
 - **Gate rollout.** All enrolled pilots must be online and staged before promotion, including pilots that have yet to check in. With site waves enabled, each site starts with one seed and admits stable agents in bounded waves once the seed stages. A heartbeat timeout triggers seed replacement and pauses admission until the replacement stages.
-- **Protect the origin.** A per-site cap limits concurrent origin chunk responses, including retries and fallback traffic. Agents retry with backoff when a site reaches its cap. The dashboard shows each site's seed, wave, queued agents, and origin usage.
+- **Protect the origin.** The coordinator advertises free origin slots on each heartbeat. Agents limit origin workers and peer fallbacks to that budget while keeping peer transfers parallel. The server enforces the hard cap if agents race for the same slot. Rejected requests retry with backoff.
+- **Detect seed loss.** During site warmup the CLI coordinator requests heartbeats every 125 ms from the seed and one standby by default. After 750 ms of silence from the assigned seed, the next site heartbeat can elect a replacement. Staged seeds and legacy clients keep the ordinary peer timeout. On high-latency networks, raise `-seed-timeout` or set it to `0` to use `-peer-ttl`. Short timeouts can cause unnecessary elections during network stalls.
 
 ## Run locally
 
@@ -65,14 +69,14 @@ $env:WAVEDEPOT_AGENT_TOKEN = 'local-demo-stable-fixture-token-only'
 
 Open the [local console](http://127.0.0.1:8080/) and enter `local-admin-demo`. Wait for the pilot to stage, then release to the stable ring. Both copies appear under their agent's `staged/<release-id>/` directory. Use `wavedepot status` or `wavedepot promote` to operate from a terminal with the admin token set.
 
-To repeat the pilot-first rollout, stop the processes with Ctrl+C, publish to a fresh release directory, and point `serve` at it. Restarting with the same release directory preserves promotion.
+To test a second version, stop the processes with Ctrl+C, edit the artifact, publish to a fresh release directory, and point `serve` at it. Restart the agents with the same per-device `-data` directories. Keep the chunk size unchanged for best reuse. A byte insertion that shifts chunk boundaries can reduce reuse. Restarting with the same release directory preserves promotion.
 
 ### Run across a LAN
 
 - Serve the coordinator with `-listen 0.0.0.0:8080 -tls-cert server.pem -tls-key server-key.pem`. Create a private `*.enrollment.json` file with a unique, cryptographically random token per device and keep the operator token separate. Pass the file with `-enrollment` and give each device only its own token through `WAVEDEPOT_AGENT_TOKEN`.
 - Set each agent's `-id`, `-site`, and `-ring` to match its enrollment. Give it its own `-data` directory and set `-coordinator` to the coordinator's HTTPS address. Set `-listen 0.0.0.0:8090` and allow that peer port within the site's network. Use `-trusted-ca` for a private CA.
 - Agents must check in from addresses other agents at the same site can reach. The coordinator uses the source IP it sees and the agent's reported listen port.
-- Allow roughly twice the artifact size per agent for its verified chunk cache and staged file. Peer HTTP endpoints are designed for distributable files on a trusted LAN.
+- Allow space for each staged version and one copy of each unique cached chunk per device. Old versions and cache entries persist until removed. Peer HTTP endpoints are designed for distributable files on a trusted LAN.
 
 ## Tests and benchmarks
 
@@ -80,17 +84,38 @@ To repeat the pilot-first rollout, stop the processes with Ctrl+C, publish to a 
 go test -count=1 ./...
 node --test e2e/dashboard.test.cjs
 go test -count=1 -v -run TestSiteRolloutSlowLink ./e2e
-$env:WAVEDEPOT_BENCH_AGENTS = '50'
+$env:WAVEDEPOT_BENCH_AGENTS = '100'
 go test -count=1 -v -run TestCLIEndToEnd ./e2e
 Remove-Item Env:WAVEDEPOT_BENCH_AGENTS
+$env:WAVEDEPOT_SCALE_AGENTS = '500'
+go test -count=1 -v -run TestReleaseReuseAtScale ./e2e
+Remove-Item Env:WAVEDEPOT_SCALE_AGENTS
+$env:WAVEDEPOT_COMPARE = '1'
+go test -count=1 -v -parallel 10 -run TestCompareSeedLimits ./e2e
+Remove-Item Env:WAVEDEPOT_COMPARE
 ```
 
-| Scenario | Direct origin traffic | WaveDepot origin traffic | Reduction |
+### Origin traffic
+
+| Scenario | Full direct downloads | WaveDepot origin traffic | Reduction |
 | --- | ---: | ---: | ---: |
 | Two-site demo build, 6 loopback agents and an 8 MiB artifact | 48 MiB | 16 MiB | 67% |
-| Local loopback benchmark, 50 agents and a 12,583,035-byte artifact | 629,151,750 bytes | 12,583,035 bytes | 98% |
+| 100 CLI processes, one site, direct and peer-assisted runs | 1,258,303,500 bytes | 12,583,035 bytes | 99% |
+| 500 loopback agents, one site, cold cache | 312.5 MiB | 640 KiB | 99.8% |
+| Same 500 agents, one of ten chunks changed | 312.5 MiB | 64 KiB | 99.98% |
 
-Both totals include the pilot's origin transfer. These runs quantify origin offload on loopback. Completion time depends on link capacity, storage, cache warmup, and load.
+The [100-process test](e2e/rollout_test.go) measured both paths on one machine. Direct downloads took 21.01 s and peer-assisted downloads took 21.50 s. The benefit here was bandwidth offload.
+
+The [500-agent test](e2e/scale_test.go) ran real HTTP agents in one Go process with independent listeners and data directories. Each version used one pilot and 20 waves of up to 25 stable agents. All 500 staged files matched the source byte for byte in both runs, with zero peer failures or origin cap rejections. The direct baseline for this test and the demo is calculated as fleet size × full file size, including the pilot.
+
+For the second version, agents reused 281.25 MiB locally, received 31.1875 MiB from peers and fetched 64 KiB from the origin. **Origin bytes fell 90% relative to the cold WaveDepot rollout.** The 99.98% figure compares against every device downloading the complete artifact directly.
+
+### Slow links and seed failure
+
+- The [scheduling comparison](e2e/compare_test.go) uses three CLI agents, three workers per agent, a 4,194,323-byte update and a single origin stream paced at 1.5 Mbit/s. Only the scheduling hints change between modes. Across five runs per mode, median time to stage all three copies dropped from **32.034 s to 23.305 s**. Median origin cap rejections dropped from 15 to 0.
+- A separate three-container test used a private Docker bridge on one host, TLS, and Linux traffic shaping at 1.5 Mbit/s. The branch seed was killed after 1 of 9 chunks. A replacement was observed **756 ms after Docker confirmed termination**. The returning seed reused 512 KiB locally, downloaded the remainder from its peer, and used zero additional origin bytes. All three SHA-256 digests matched. The [portable fault test](e2e/site_rollout_test.go) uses a throttled HTTP writer and kills a CLI seed during a blocked transfer.
+
+Timings are observations on one workstation. The scale and fault tests run locally, independently of the six-agent hosted demo.
 
 The [CLI end-to-end suite](e2e/rollout_test.go) checks actual staged files, authorization, pilot gating, persisted promotion, site separation, corrupt chunks, interrupted peer transfers, resume after process restart, and verified HTTPS. The [site rollout test](e2e/site_rollout_test.go) slows the origin stream and stops the seed during a rollout, then checks replacement, wave admission, and the origin cap. The [hosted demo suite](cmd/hosted-demo) covers visitor isolation, concurrent duplicate launches, repeat runs, expiry, cleanup, rate limits, and failure responses.
 

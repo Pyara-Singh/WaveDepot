@@ -37,7 +37,7 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 		devices = append(devices, testDevice(id, "branch", "stable"))
 	}
 	coord, err := ferry.NewCoordinator(release, devices, adminToken, ttl, ferry.SitePolicy{
-		WaveSize: 1, OriginLimit: 1,
+		WaveSize: 1, OriginLimit: 1, SeedTimeout: 750 * time.Millisecond,
 	}, "pilot")
 	if err != nil {
 		t.Fatal(err)
@@ -72,8 +72,10 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 	f := &fleet{t: t, exe: exe, release: release, address: server.URL, client: &http.Client{Timeout: 2 * time.Second}}
 	f.launch("pilot", "headquarters", "pilot", filepath.Join(root, "pilot"), false, "-parallel", "4")
 	f.launch("hq-stable", "headquarters", "stable", filepath.Join(root, "hq-stable"), false)
-	firstSeed := f.launch("branch-01", "branch", "stable", filepath.Join(root, "branch-01"), false, "-parallel", "4")
-	f.launch("branch-02", "branch", "stable", filepath.Join(root, "branch-02"), false, "-parallel", "4")
+	// The normal polling interval exceeds the fast seed timeout. Both the
+	// warming seed and its standby must honor the coordinator's advice.
+	firstSeed := f.launch("branch-01", "branch", "stable", filepath.Join(root, "branch-01"), false, "-parallel", "4", "-poll", "1s")
+	f.launch("branch-02", "branch", "stable", filepath.Join(root, "branch-02"), false, "-parallel", "4", "-poll", "1s")
 	// Force origin fallback in the first wave to keep it open while checking the next wave.
 	f.launch("branch-03", "branch", "stable", filepath.Join(root, "branch-03"), true, "-parallel", "3")
 	f.launch("branch-04", "branch", "stable", filepath.Join(root, "branch-04"), false)
@@ -127,7 +129,7 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 	}
 	status := f.status()
 	branch = siteByName(t, status, "branch")
-	if branch.Wave != 2 || branch.OriginPeak != 1 || branch.OriginThrottled == 0 || branch.OriginInFlight != 0 {
+	if branch.Wave != 2 || branch.OriginPeak != 1 || branch.OriginThrottled != 0 || branch.OriginInFlight != 0 {
 		t.Fatalf("did not observe bounded origin traffic in both waves: %+v", branch)
 	}
 	if branch.OriginBytes <= 2*manifest.Size || branch.OriginBytes > 2*manifest.Size+chunkSize {
@@ -147,6 +149,9 @@ func TestSiteRolloutSlowLink(t *testing.T) {
 	}
 	t.Logf("Slow origin: 64 KiB per 100 ms per stream, cap=%d. Seed failover began in %s after kill. Branch waves=%d, origin bytes=%d, cap retries=%d. Warm site origin bytes=%d.",
 		branch.OriginLimit, recovery.Round(time.Millisecond), branch.Wave, branch.OriginBytes, branch.OriginThrottled, headquarters.OriginBytes)
+	if recovery >= ttl {
+		t.Fatalf("seed replacement took %s, expected recovery before the regular %s TTL", recovery, ttl)
+	}
 }
 
 func waitForSignal(t *testing.T, signal <-chan struct{}, description string) {

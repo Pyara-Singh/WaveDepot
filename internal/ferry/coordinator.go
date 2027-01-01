@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	maxReportJSON   = 256 << 10
-	maxManifestJSON = 24 << 20
-	maxPeers        = 16
-	maxAgents       = 256
+	maxReportJSON    = 256 << 10
+	maxManifestJSON  = 24 << 20
+	maxPeers         = 16
+	maxAgents        = 500
+	schedulingHeader = "X-WaveDepot-Scheduling"
 )
 
 //go:embed web
@@ -42,6 +43,7 @@ type Report struct {
 	Ready        []int  `json:"ready"`
 	State        string `json:"state"`
 	PeerBytes    int64  `json:"peer_bytes"`
+	CacheBytes   int64  `json:"cache_bytes,omitempty"`
 	OriginBytes  int64  `json:"origin_bytes"`
 	PeerFailures int64  `json:"peer_failures"`
 }
@@ -55,6 +57,9 @@ type Assignment struct {
 	ReleaseID string    `json:"release_id"`
 	Manifest  *Manifest `json:"manifest,omitempty"`
 	Peers     []Peer    `json:"peers,omitempty"`
+	// Absent means uncapped. Zero means other agents hold all the slots.
+	OriginSlots *int `json:"origin_slots,omitempty"`
+	PollMillis  int  `json:"poll_ms,omitempty"`
 }
 
 type NodeStatus struct {
@@ -66,6 +71,7 @@ type NodeStatus struct {
 	LastSeen     time.Time `json:"last_seen"`
 	Online       bool      `json:"online"`
 	PeerBytes    int64     `json:"peer_bytes"`
+	CacheBytes   int64     `json:"cache_bytes"`
 	OriginBytes  int64     `json:"origin_bytes"`
 	PeerFailures int64     `json:"peer_failures"`
 }
@@ -92,6 +98,7 @@ type session struct {
 	address string
 	seen    time.Time
 	wave    int
+	timeout time.Duration
 }
 
 type Coordinator struct {
@@ -117,6 +124,9 @@ func NewCoordinator(dir string, devices []Device, adminToken string, peerTTL tim
 	}
 	if policy.WaveSize < 0 || policy.WaveSize > maxAgents || policy.OriginLimit < 0 || policy.OriginLimit > maxAgents {
 		return nil, fmt.Errorf("site wave size and origin limit must be between 0 and %d", maxAgents)
+	}
+	if policy.SeedTimeout != 0 && policy.SeedTimeout < 300*time.Millisecond {
+		return nil, errors.New("seed timeout must be zero or at least 300ms")
 	}
 	enrolled, err := enrollment(devices, adminToken)
 	if err != nil {
@@ -195,7 +205,7 @@ func (c *Coordinator) fleetReady(expected []string) bool {
 	now := time.Now()
 	for _, id := range expected {
 		node, exists := c.nodes[id]
-		if !exists || now.Sub(node.seen) > c.peerTTL || node.report.State == "retrying" {
+		if !exists || !c.online(node, now) || node.report.State == "retrying" {
 			return false
 		}
 		if c.eligible(node) {
@@ -242,8 +252,8 @@ func (c *Coordinator) heartbeat(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "agent address unavailable", http.StatusBadRequest)
 		return
 	}
-	now := time.Now()
 	c.mu.Lock()
+	now := time.Now()
 	previous := c.nodes[report.ID]
 	c.nodes[report.ID] = session{
 		report: report, address: net.JoinHostPort(ip.Unmap().String(), strconv.Itoa(report.Port)), seen: now,
@@ -256,12 +266,18 @@ func (c *Coordinator) heartbeat(w http.ResponseWriter, r *http.Request) {
 		c.advanceSite(report.Site, now)
 	}
 	assignment := Assignment{}
+	// Older agents strictly decode JSON. Only send hints to clients that
+	// understand them, and never shorten a legacy agent's heartbeat timeout.
+	if r.Header.Get(schedulingHeader) == "1" {
+		w.Header().Set(schedulingHeader, "1")
+		c.schedule(report, &assignment)
+	}
 	if c.eligible(c.nodes[report.ID]) {
 		assignment.ReleaseID = c.manifest.ID
 		if report.ReleaseID != c.manifest.ID {
 			assignment.Manifest = &c.manifest
 		}
-		if report.WantPeers {
+		if report.WantPeers && report.ReleaseID == c.manifest.ID && report.State != "staged" {
 			assignment.Peers = c.peersFor(report, now)
 		}
 	}
@@ -273,7 +289,8 @@ func (c *Coordinator) validReport(report Report) bool {
 	if !portableName.MatchString(report.ID) || !portableName.MatchString(report.Site) ||
 		(report.Ring != "pilot" && report.Ring != "stable") || report.Port < 1 || report.Port > 65535 ||
 		(report.ReleaseID != "" && !validDigest(report.ReleaseID)) || len(report.Ready) > MaxChunks ||
-		report.PeerBytes < 0 || report.OriginBytes < 0 || report.PeerFailures < 0 {
+		report.PeerBytes < 0 || report.OriginBytes < 0 || report.PeerFailures < 0 ||
+		report.CacheBytes < 0 || (report.ReleaseID == c.manifest.ID && report.CacheBytes > c.manifest.Size) {
 		return false
 	}
 	switch report.State {
@@ -301,24 +318,30 @@ func (c *Coordinator) eligible(node session) bool {
 }
 
 func (c *Coordinator) peersFor(report Report, now time.Time) []Peer {
-	candidates := make([]session, 0, len(c.nodes))
+	// Sort a compact list of peer details, avoiding copies of
+	// the full session on each comparison.
+	type candidate struct {
+		id   string
+		peer Peer
+	}
+	candidates := make([]candidate, 0, len(c.nodes))
 	for id, node := range c.nodes {
 		if id != report.ID && node.report.Site == report.Site && node.report.ReleaseID == c.manifest.ID &&
-			len(node.report.Ready) > 0 && c.eligible(node) && now.Sub(node.seen) <= c.peerTTL {
-			candidates = append(candidates, node)
+			len(node.report.Ready) > 0 && c.eligible(node) && c.online(node, now) {
+			candidates = append(candidates, candidate{id, Peer{Address: node.address, Ready: node.report.Ready}})
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		a, b := candidates[i], candidates[j]
-		if len(a.report.Ready) == len(b.report.Ready) {
-			return a.report.ID < b.report.ID
+		if len(a.peer.Ready) == len(b.peer.Ready) {
+			return a.id < b.id
 		}
-		return len(a.report.Ready) > len(b.report.Ready)
+		return len(a.peer.Ready) > len(b.peer.Ready)
 	})
 	count := min(len(candidates), maxPeers)
 	peers := make([]Peer, 0, count)
 	for _, node := range candidates[:count] {
-		peers = append(peers, Peer{Address: node.address, Ready: node.report.Ready})
+		peers = append(peers, node.peer)
 	}
 	return peers
 }
@@ -338,7 +361,7 @@ func (c *Coordinator) origin(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	node, registered := c.nodes[agentID]
-	allowed := registered && c.eligible(node) && time.Since(node.seen) <= c.peerTTL
+	allowed := registered && c.eligible(node) && c.online(node, time.Now())
 	site := c.sites[node.report.Site]
 	limited := false
 	if allowed && site != nil && r.Method == http.MethodGet {
@@ -448,11 +471,12 @@ func (c *Coordinator) Snapshot() Status {
 		report := node.report
 		status := NodeStatus{
 			ID: report.ID, Site: report.Site, Ring: report.Ring, State: "waiting", LastSeen: node.seen,
-			Online: now.Sub(node.seen) <= c.peerTTL,
+			Online: c.online(node, now),
 		}
 		if report.ReleaseID == c.manifest.ID && c.eligible(node) {
 			status.Ready, status.State = len(report.Ready), report.State
 			status.PeerBytes, status.OriginBytes, status.PeerFailures = report.PeerBytes, report.OriginBytes, report.PeerFailures
+			status.CacheBytes = report.CacheBytes
 		}
 		result.Nodes = append(result.Nodes, status)
 	}
